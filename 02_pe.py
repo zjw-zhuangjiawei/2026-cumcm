@@ -20,13 +20,12 @@
 电价与光伏），日末会倾向把电量用尽，这是该模型的固有近似。
 
 目标中**不含紧急购电费用**：平衡式取等式，模型必须用计划购电把负荷顶满，不留
-紧急购电的口子——"优化目标是没有紧急购电量"。紧急购电量在计划定死之后单独算：
-计划是 0:00 按预测做的，实际负荷偏高或光伏偏低时，缺口才由紧急购电补上：
+紧急购电的口子——"优化目标是没有紧急购电量"。
 
-    em_t = max(0, load_t^real·Δ + c_t·Δ − pv_t^real·Δ − d_t·Δ − buy_t·Δ)
-
-实际值取自 stable_02_combined.csv（附件 2 整理结果）。点估计取 load^real =
-load_pred 时 em ≡ 0；用实际值评估，点估计方案就会暴露紧急购电。
+计划定死后，按**实际**负荷/光伏重新调度储能并结算，见 dispatch_realized()。计划
+只约束买多少电；储能是微网自己的资产，实际运行时随时可调，所以不照着预测时代的
+充放电曲线死执行，而是"能存就存、能放就放，最后才紧急购电"。实际值取自
+stable_02_combined.csv（附件 2 整理结果）。
 
 `run()` 只接受逐日负荷/光伏的估计值矩阵，因此点估计以外的策略（如 02_quantile.py
 的分位数策略）复用同一套求解与评估逻辑，只替换估计值的构造方式。
@@ -50,6 +49,8 @@ ETA = 0.9  # 充电效率 = 放电效率 = 90%
 TERMINAL_SOC: float | None = None
 EMERGENCY_RATIO = 5.0  # 紧急购电电价 = 交易时刻电价的 5 倍
 SLOTS = 144  # 每天时段数
+
+CUR_BIG_M = 20000.0  # 弃光上界 (kW)，仅用于把弃光与"储能确实存不下"的 0-1 指示变量关联
 
 REPORT_DATES = ["2025-03-20", "2025-06-21", "2025-09-23", "2025-12-21"]  # 题目表 3 指定日期
 
@@ -75,6 +76,8 @@ def solve_day(price: np.ndarray, load: np.ndarray, pv: np.ndarray, e_init: float
     cur = [pulp.LpVariable(f"cur_{t}", lowBound=0) for t in range(n)]
     soc = [pulp.LpVariable(f"soc_{t}", lowBound=E_MIN, upBound=E_MAX) for t in range(n)]
     mode = [pulp.LpVariable(f"mode_{t}", cat="Binary") for t in range(n)]  # 1 充电，0 放电
+    full = [pulp.LpVariable(f"full_{t}", cat="Binary") for t in range(n)]  # 1 = 本时段末已顶格
+    pmax = [pulp.LpVariable(f"pmax_{t}", cat="Binary") for t in range(n)]  # 1 = 本时段充电已满功率
 
     prob += pulp.lpSum(float(price[t]) * buy[t] for t in range(n))
 
@@ -84,6 +87,17 @@ def solve_day(price: np.ndarray, load: np.ndarray, pv: np.ndarray, e_init: float
         prob += dis[t] <= P_MAX * (1 - mode[t])
         prev = e_init if t == 0 else soc[t - 1]
         prob += soc[t] == prev + (ETA * chg[t] - dis[t] / ETA) * DT
+
+        # **能存就不丢**：只有储能此刻确实吸收不了，才允许弃光。弃光只约束总量是不够的
+        # ——"什么时候弃"和"弃多少"在同价解里可以任意挪，默认解会给出"电池还空着却在
+        # 弃光"这种读起来像故意浪费的方案。这里直接约束：弃光时段必须满足二者之一
+        #   (a) 本时段末储电量已到上限 E_MAX（余下容量装不下），
+        #   (b) 本时段充电已到功率上限 P_MAX（想充也充不快了）。
+        # 光伏盈余超过 P_MAX 时走 (b)，被剩余容量卡住时走 (a)，两种情形覆盖了所有
+        # "确实存不下"的情况，因此不会误删可行解。
+        prob += soc[t] >= E_MAX - (E_MAX - E_MIN) * (1 - full[t])
+        prob += chg[t] >= P_MAX - P_MAX * (1 - pmax[t])
+        prob += cur[t] <= CUR_BIG_M * (full[t] + pmax[t])
 
     if TERMINAL_SOC is not None:
         prob += soc[n - 1] == TERMINAL_SOC
@@ -104,19 +118,69 @@ def solve_day(price: np.ndarray, load: np.ndarray, pv: np.ndarray, e_init: float
     assert (np.minimum(chg_v, dis_v) < 1e-6).all(), "同一时段同时充放电"
     assert (buy_v >= -1e-9).all() and (cur_v >= -1e-9).all(), "购电或弃光为负"
 
+    # 能存就不丢：弃光只允许出现在储能确实吸收不了的时段
+    spill = cur_v > 1e-6
+    assert (
+        (soc_v[spill] >= E_MAX - 1e-6) | (chg_v[spill] >= P_MAX - 1e-6)
+    ).all(), "储能尚可吸收却弃光"
+
     return buy_v, chg_v, dis_v, cur_v, soc_v
 
 
-def emergency_purchase(
-    buy: np.ndarray, chg: np.ndarray, dis: np.ndarray, load: np.ndarray, pv: np.ndarray
-) -> np.ndarray:
-    """计划固定后，按实际负荷/光伏算紧急购电量 (kWh)。
+def dispatch_realized(
+    price: np.ndarray, buy: np.ndarray, load: np.ndarray, pv: np.ndarray, e_init: float
+):
+    """计划购电量已定，按**实际**负荷/光伏重新调度储能，最小化紧急购电。
 
-    储能充放电按计划执行，光伏盈余可以随时弃掉，因此只有"供电仍不足"才触发
-    紧急购电。实际值与预测值相同时结果恒为 0。
+    计划只约束"从外网买多少电"；储能是微网自己的资产，实际运行中随时可调，所以
+    实际调度不该照着预测时代的充放电曲线死执行。原则是"能存就存、能放就放，最后
+    才紧急购电"：
+
+        min  Σ 5·price_t·em_t
+        s.t. buy_t + pv_t + dis_t + em_t ≥ load_t + chg_t
+             E_t = E_{t-1} + (η·chg_t − dis_t/η)·Δ,  1200 ≤ E_t ≤ 10800
+             0 ≤ chg_t, dis_t ≤ 5000, chg_t ≤ 5000·y_t, dis_t ≤ 5000·(1−y_t)
+
+    平衡式取**不等式**：多买的电可以不用（不允许向电网卖电），因此光伏盈余不必写成
+    单独的弃光变量——不用就是弃掉，模型不可能出现"储能还有空位却在弃光"。em 的系数
+    为正，最优解处 em_t = max(0, load + chg − buy − pv − dis)，即真正的紧急购电量。
+
+    返回 (chg, dis, em, soc)。em 已换算成 kWh，其余为功率 kW、电量 kWh。
+
+    注意本式用到当天全部实际值，属事后结算，不是可实现的在线调度——在线调度只能
+    用当时已知的信息，紧急购电量会更高。这里评估的是计划落地的**下界**。
     """
-    shortfall = load * DT + chg * DT - pv * DT - dis * DT - buy * DT  # kWh
-    return np.clip(shortfall, 0.0, None)
+    n = len(price)
+    prob = pulp.LpProblem("realized", pulp.LpMinimize)
+    chg = [pulp.LpVariable(f"chg_{t}", lowBound=0, upBound=P_MAX) for t in range(n)]
+    dis = [pulp.LpVariable(f"dis_{t}", lowBound=0, upBound=P_MAX) for t in range(n)]
+    em = [pulp.LpVariable(f"em_{t}", lowBound=0) for t in range(n)]
+    soc = [pulp.LpVariable(f"soc_{t}", lowBound=E_MIN, upBound=E_MAX) for t in range(n)]
+    mode = [pulp.LpVariable(f"mode_{t}", cat="Binary") for t in range(n)]
+
+    prob += EMERGENCY_RATIO * pulp.lpSum(float(price[t]) * em[t] for t in range(n))
+
+    for t in range(n):
+        prob += (
+            float(buy[t]) + float(pv[t]) + dis[t] + em[t] >= float(load[t]) + chg[t]
+        )
+        prob += chg[t] <= P_MAX * mode[t]
+        prob += dis[t] <= P_MAX * (1 - mode[t])
+        prev = e_init if t == 0 else soc[t - 1]
+        prob += soc[t] == prev + (ETA * chg[t] - dis[t] / ETA) * DT
+
+    status = prob.solve(pulp.PULP_CBC_CMD(msg=0))
+    assert pulp.LpStatus[status] == "Optimal", f"实际调度求解失败: {pulp.LpStatus[status]}"
+
+    chg_v = np.array([v.value() for v in chg])
+    dis_v = np.array([v.value() for v in dis])
+    em_v = np.array([v.value() for v in em]) * DT
+    soc_v = np.array([v.value() for v in soc])
+
+    path = np.concatenate(([e_init], soc_v))
+    assert (path <= E_MAX + 1e-6).all() and (path >= E_MIN - 1e-6).all(), "实际调度储电量越界"
+    assert (np.minimum(chg_v, dis_v) < 1e-6).all(), "实际调度同时充放电"
+    return chg_v, dis_v, em_v, soc_v
 
 
 def load_data():
@@ -161,11 +225,14 @@ def run(
     tag: str,
     solver=None,
 ) -> pl.DataFrame:
-    """按给定的逐日负荷/光伏估计值求解全年计划，并按实际值评估紧急购电。
+    """按给定的逐日负荷/光伏估计值求解全年计划，并按实际值结算紧急购电。
 
-    load_m / pv_m 是决策所依据的估计值，load_real_m / pv_real_m 是事后评估用的
+    load_m / pv_m 是决策所依据的估计值，load_real_m / pv_real_m 是事后结算用的
     实际值。策略之间的差别只体现在 load_m / pv_m 的构造（点估计、分位数、场景…），
-    因此求解与评估共用本函数。
+    因此求解与结算共用本函数。
+
+    跨日衔接用**实际**储电量：当天 24:00 电池里剩多少电是物理事实，次日 0:00 的
+    计划必须按它来做，不能按前一天的计划值。
 
     solver 为单日求解函数，签名 (price, load, pv, e_init, day)，默认 solve_day。
     02_saa.py 传入带情景的随机规划求解器以复用本函数。
@@ -175,14 +242,16 @@ def run(
     n_days = len(load_m)
     rows: list[tuple] = []
     total_buy = total_em = total_cur = total_cost = total_em_cost = 0.0
-    e_init = E_INIT  # 跨日衔接：当天 0:00 储电量 = 前一天 24:00 储电量
+    e_init = E_INIT  # 跨日衔接：当天 0:00 储电量 = 前一天 24:00 的实际储电量
 
     for d in range(n_days):
         load, pv = load_m[d], pv_m[d]
-        buy, chg, dis, cur, soc = solver(price, load, pv, e_init, d)
-        e_init = float(soc[-1])
-        # 计划充放电按约执行，实际负荷/光伏偏离预测时缺口由紧急购电补上。
-        em = emergency_purchase(buy, chg, dis, load_real_m[d], pv_real_m[d])
+        # 计划只取购电量 buy 和弃光量 cur；充放电由实际调度重新决定。
+        buy, _, _, cur, _ = solver(price, load, pv, e_init, d)
+        chg, dis, em, soc = dispatch_realized(
+            price, buy, load_real_m[d], pv_real_m[d], e_init
+        )
+        e_init = float(soc[-1])  # 次日 0:00 的储电量是实际值，不是计划值
 
         total_buy += buy.sum() * DT
         total_em += em.sum()

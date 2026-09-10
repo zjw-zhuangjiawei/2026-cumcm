@@ -11,15 +11,24 @@
 
     min  Σ_t price_t·buy_t·Δ
        + (5/S)·Σ_{s=1}^{S} Σ_t price_t·em_{s,t}
-    s.t. buy_t + μ^P_t + d_t = μ^L_t + c_t + cur_t        （按预测期望平衡）
+    s.t. buy_t + μ^P_t + d_t ≥ μ^L_t + c_t + cur_t        （按预测期望平衡，可多买）
          E_t = E_{t-1} + (η c_t - d_t/η)Δ
          1200 ≤ E_t ≤ 10800,  0 ≤ c_t, d_t ≤ 5000
          c_t ≤ 5000·y_t,  d_t ≤ 5000(1-y_t),  y_t ∈ {0,1}
          em_{s,t} ≥ (load_{s,t} + c_t - pv_{s,t} - d_t - buy_t)·Δ,  em_{s,t} ≥ 0
 
 em_{s,t} 就是情景 s 下的紧急购电量（kWh）。目标中 em 的系数为正，求解器会把
-它压到下界，即 em_{s,t} = max(0, 缺口)——无需再写 max。情景内的光伏盈余（以及
-多购的电量）不计成本地弃掉，与点估计、分位数策略的口径一致。
+它压到下界，即 em_{s,t} = max(0, 缺口)——无需再写 max。
+
+日前平衡取**不等式**很关键。取等式的写法下，模型想"多买一点电来压低紧急购电"时，
+多买的电无处可去，只能记到弃光变量上——于是弃光列里混进大量"买进来又扔掉"的电，
+在光伏为零的夜间也会出现弃光。改成不等式后，多买的电直接就是"不用"，弃光变量只
+剩下"光伏确实存不下"这一种含义（并由 full/pmax 两个 0-1 变量约束，见下）。
+
+约束 cur_t ≤ M·(full_t + pmax_t) 配合 soc_t ≥ E_MIN + (E_MAX−E_MIN)·full_t 与
+chg_t ≥ P_MAX·pmax_t，保证**只有储能此刻确实吸收不了才弃光**：要么本时段末已顶格，
+要么充电已到功率上限。否则同价解里弃光的位置可以任意挪，会输出"电池还空着却在
+弃光"这种读起来像故意浪费的方案（费用相同，但没法写进论文）。
 
 情景由预测期望与标准差按正态分布逐时段独立抽样得到（预测序列只给了逐时段的
 边际标准差，未给时段间相关结构），光伏出力截断到非负。抽取情景数 S 越大，
@@ -100,7 +109,10 @@ def solve_day_saa(
 
     off = {}
     k = 0
-    for name, size in (("buy", n), ("chg", n), ("dis", n), ("cur", n), ("soc", n), ("mode", n)):
+    for name, size in (
+        ("buy", n), ("chg", n), ("dis", n), ("cur", n),
+        ("soc", n), ("mode", n), ("full", n), ("pmax", n),
+    ):
         off[name] = k
         k += size
     off["em"] = k
@@ -130,8 +142,13 @@ def solve_day_saa(
     # em 必须显式下界为 0：否则目标系数为正会把 em 推向 −∞（buy 无上界可把缺口压到 −∞）
     lower[off["em"]:] = 0.0
 
+    lower[off["full"]:off["full"] + n], upper[off["full"]:off["full"] + n] = 0.0, 1.0
+    lower[off["pmax"]:off["pmax"] + n], upper[off["pmax"]:off["pmax"] + n] = 0.0, 1.0
+
     integrality = np.zeros(nvar)
     integrality[off["mode"]:off["mode"] + n] = 1  # y_t 为 0-1 变量
+    integrality[off["full"]:off["full"] + n] = 1
+    integrality[off["pmax"]:off["pmax"] + n] = 1
 
     rows: list[int] = []
     cols: list[int] = []
@@ -149,11 +166,13 @@ def solve_day_saa(
         con_ub.append(high)
 
     for t in range(n):
-        # 日前功率平衡（kW）：按预测期望写，计划须把期望意义下的负荷顶满
+        # 日前功率平衡（kW）：按预测期望写。取**不等式**——多买的电可以不用（不允许
+        # 向电网卖电），于是模型的"多买一点来对冲紧急购电"不必再借 cur 当垃圾桶，
+        # 弃光变量也就只剩"光伏确实存不下"这一种含义。
         add_row(
             [(var("buy", t), 1.0), (var("dis", t), 1.0), (var("chg", t), -1.0), (var("cur", t), -1.0)],
             load_mu[t] - pv_mu[t],
-            load_mu[t] - pv_mu[t],
+            np.inf,
         )
         # 禁止同时充放电：chg ≤ P·y，dis ≤ P·(1−y)
         add_row([(var("chg", t), 1.0), (var("mode", t), -pe.P_MAX)], -np.inf, 0.0)
@@ -166,6 +185,19 @@ def solve_day_saa(
         else:
             rec.append((var("soc", t - 1), -1.0))
         add_row(rec, rhs, rhs)
+        # 能存就不丢，语义同 02_pe.solve_day：
+        #   soc ≥ E_MIN + (E_MAX−E_MIN)·full,  chg ≥ P_MAX·pmax,  cur ≤ M·(full+pmax)
+        add_row(
+            [(var("soc", t), 1.0), (var("full", t), -(pe.E_MAX - pe.E_MIN))],
+            pe.E_MIN,
+            np.inf,
+        )
+        add_row([(var("chg", t), 1.0), (var("pmax", t), -pe.P_MAX)], 0.0, np.inf)
+        add_row(
+            [(var("cur", t), 1.0), (var("full", t), -pe.CUR_BIG_M), (var("pmax", t), -pe.CUR_BIG_M)],
+            -np.inf,
+            0.0,
+        )
         # 各情景下的供电缺口（kWh），由紧急购电补足
         for s in range(n_scen):
             add_row(
@@ -204,6 +236,12 @@ def solve_day_saa(
     assert chg_v.max() <= pe.P_MAX + 1e-6 and dis_v.max() <= pe.P_MAX + 1e-6, "充放电功率越界"
     assert (np.minimum(chg_v, dis_v) < 1e-6).all(), "同一时段同时充放电"
     assert (buy_v >= -1e-9).all() and (cur_v >= -1e-9).all(), "购电或弃光为负"
+
+    # 能存就不丢：弃光只允许出现在储能确实吸收不了的时段
+    spill = cur_v > 1e-6
+    assert (
+        (soc_v[spill] >= pe.E_MAX - 1e-6) | (chg_v[spill] >= pe.P_MAX - 1e-6)
+    ).all(), "储能尚可吸收却弃光"
 
     # 目标中 em 的系数为正，最优解处应恰好等于缺口（即 max(0, ·)），验证模型是紧的
     em_v = x[off["em"]:].reshape(n_scen, n)

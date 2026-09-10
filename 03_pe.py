@@ -23,12 +23,12 @@ LP 里不必再加 0-1 变量强制 δ⁺δ⁻ = 0：给定 buy，把 δ⁺ = δ
 余下的时段。后一阶段覆盖前一阶段的决策，最终结果取每个时段最后一次决策。这是
 "预报随时更新、决策只能向前看"的真实约束，不是近似取舍。
 
-储能不走合同：充放电量在每次调整时重新优化，按最终决策执行，不额外计费。
+储能不走合同、也不计费：各阶段求解时的充放电量只是当时预测下的调度，实际执行时
+按 02_pe.dispatch_realized() 用实际负荷/光伏重新调度——能存就存、能放就放，最后
+才紧急购电。计划与调整真正定死的是**购电量**。
 
 费用三块：计划购电费 Σ price·buy^plan·Δ、调整相关费 Σ price·(1.5δ⁺ − 0.5δ⁻)·Δ、
-紧急购电费 Σ 5·price·em，其中紧急购电量按实际负荷/光伏事后结算
-
-    em_t = max(0, load_t^real·Δ + chg_t·Δ − pv_t^real·Δ − dis_t·Δ − buy_t^adj·Δ)
+紧急购电费 Σ 5·price·em。紧急购电量按实际负荷/光伏事后结算。
 
 各阶段的功率平衡取等式（按该时刻的预测值平衡），因此计划本身不含紧急购电的口子，
 与问题 2 的口径一致。
@@ -145,6 +145,8 @@ def solve_stage(
     cur = [pulp.LpVariable(f"cur_{t}", lowBound=0) for t in range(n)]
     soc = [pulp.LpVariable(f"soc_{t}", lowBound=E_MIN, upBound=E_MAX) for t in range(n)]
     mode = [pulp.LpVariable(f"mode_{t}", cat="Binary") for t in range(n)]
+    full = [pulp.LpVariable(f"full_{t}", cat="Binary") for t in range(n)]  # 1 = 本时段末已顶格
+    pmax = [pulp.LpVariable(f"pmax_{t}", cat="Binary") for t in range(n)]  # 1 = 本时段充电已满功率
 
     if s == 0:
         prob += pulp.lpSum(float(price[t]) * buy[t] for t in range(n))
@@ -165,6 +167,11 @@ def solve_stage(
         if s > 0:
             prob += up[t] - dn[t] == buy[t] - float(plan[t])
 
+        # 能存就不丢，语义同 02_pe.solve_day
+        prob += soc[t] >= E_MAX - (E_MAX - E_MIN) * (1 - full[t])
+        prob += chg[t] >= P_MAX - P_MAX * (1 - pmax[t])
+        prob += cur[t] <= pe.CUR_BIG_M * (full[t] + pmax[t])
+
     status = prob.solve(pulp.PULP_CBC_CMD(msg=0))
     assert pulp.LpStatus[status] == "Optimal", f"求解失败: {pulp.LpStatus[status]}"
 
@@ -179,6 +186,12 @@ def solve_stage(
     assert chg_v.max() <= P_MAX + 1e-6 and dis_v.max() <= P_MAX + 1e-6, "充放电功率越界"
     assert (np.minimum(chg_v, dis_v) < 1e-6).all(), "同一时段同时充放电"
     assert (buy_v >= -1e-9).all() and (cur_v >= -1e-9).all(), "购电或弃光为负"
+
+    # 能存就不丢：弃光只允许出现在储能确实吸收不了的时段
+    spill = cur_v > 1e-6
+    assert (
+        (soc_v[spill] >= E_MAX - 1e-6) | (chg_v[spill] >= P_MAX - 1e-6)
+    ).all(), "储能尚可吸收却弃光"
     return buy_v, chg_v, dis_v, cur_v, soc_v
 
 
@@ -243,16 +256,19 @@ def run(
     e_init = E_INIT
 
     for d in range(n_days):
-        buy_plan, buy, chg, dis, cur, soc = solve_day(
+        # 计划/调整只定购电量 buy 和弃光量 cur；充放电由实际调度按实际负荷/光伏重定。
+        buy_plan, buy, _, _, cur, _ = solve_day(
             price, load_m[d], pv_m[d], e_init, use_adjust
         )
-        e_init = float(soc[-1])
+        chg, dis, em, soc = pe.dispatch_realized(
+            price, buy, load_real_m[d], pv_real_m[d], e_init
+        )
+        e_init = float(soc[-1])  # 次日 0:00 的储电量是实际值
 
         delta = buy - buy_plan
         up = np.clip(delta, 0.0, None)
         dn = np.clip(-delta, 0.0, None)
         assert (np.minimum(up, dn) < 1e-6).all(), "同一时段同时上调和下调"
-        em = pe.emergency_purchase(buy, chg, dis, load_real_m[d], pv_real_m[d])
 
         plan_kwh += buy_plan.sum() * DT
         up_kwh += up.sum() * DT
