@@ -36,6 +36,7 @@ uv lock --upgrade-package numpy   # 只升级指定包
 - 求解脚本写在仓库根目录（如 `01.py`、`02.py`），按题号命名；可复用的通用逻辑才放进 `src/2026_cumcm/`。
 - 输入数据在 `附件/`，输出结果以 CSV 形式落在根目录（如 `plan_01.csv`）。数据文件用 `polars` 读写。
 - 求解结果需要可复现：固定随机种子，脚本重复运行应得到相同输出。
+- 提交信息禁止添加 `Co-Authored-By` trailer 及任何形式的 Claude 署名，commit 保持单一作者（Zhuang Jiawei）。若已推送到远端才发现带署名，改写历史后 force-push。
 
 ## 工作流
 
