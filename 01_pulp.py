@@ -6,7 +6,11 @@
          E_t = E_{t-1} + (η·c_t - d_t/η)·Δ             (SOC 递推)
          E_min ≤ E_t ≤ E_max                            (容量)
          0 ≤ c_t, d_t ≤ P                               (充放电功率)
+         c_t ≤ P·y_t, d_t ≤ P·(1-y_t), y_t ∈ {0,1}      (禁止同时充放电)
          E_144 = E_0                                    (终端回到 6000)
+
+0-1 变量 y_t 是必须的：只写成 LP 时求解器可能返回同一时段既充电又放电的解，
+物理上不可行，还会虚增储能吞吐量，把该弃的光"充进去再放出来"消化掉。
 
 单位：功率 kW，电量 kWh，电价 元/kWh，时段长度 DT = 1/6 h。
 """
@@ -36,12 +40,16 @@ chg = [pulp.LpVariable(f"chg_{t}", lowBound=0, upBound=P_MAX) for t in range(n)]
 dis = [pulp.LpVariable(f"dis_{t}", lowBound=0, upBound=P_MAX) for t in range(n)]
 cur = [pulp.LpVariable(f"cur_{t}", lowBound=0) for t in range(n)]
 soc = [pulp.LpVariable(f"soc_{t}", lowBound=E_MIN, upBound=E_MAX) for t in range(n)]
+mode = [pulp.LpVariable(f"mode_{t}", cat="Binary") for t in range(n)]  # 1 充电，0 放电
 
 prob += pulp.lpSum(float(price[t]) * buy[t] for t in range(n))
 
 for t in range(n):
     # 交流侧功率平衡（kW）：购电 + 光伏 + 放电 = 负荷 + 充电 + 弃光
     prob += buy[t] + float(pv[t]) + dis[t] == float(load[t]) + chg[t] + cur[t]
+    # 同一时段只能充电或放电，不能同时进行
+    prob += chg[t] <= P_MAX * mode[t]
+    prob += dis[t] <= P_MAX * (1 - mode[t])
     # 储能电量递推（kWh）
     prev = E_INIT if t == 0 else soc[t - 1]
     prob += soc[t] == prev + (ETA * chg[t] - dis[t] / ETA) * DT
