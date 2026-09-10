@@ -44,6 +44,10 @@ E_MAX = 10800.0  # 储电量上限 (kWh)
 E_MIN = 1200.0  # 储电量下限 (kWh)
 E_INIT = 6000.0  # 2025-01-01 0:00 的储电量 (kWh)，其后逐日承接前一日末值
 ETA = 0.9  # 充电效率 = 放电效率 = 90%
+# 日末储电量约束 (kWh)。None 表示日末自由——问题 2 不要求 0:00 与 24:00 储电量相同，
+# 逐日求解下日末会自然滑向下限，但**不作假设**；若日后改题（如要求日末回到某水位），
+# 只改这一处即可，两个求解器都读它。
+TERMINAL_SOC: float | None = None
 EMERGENCY_RATIO = 5.0  # 紧急购电电价 = 交易时刻电价的 5 倍
 SLOTS = 144  # 每天时段数
 
@@ -80,6 +84,9 @@ def solve_day(price: np.ndarray, load: np.ndarray, pv: np.ndarray, e_init: float
         prob += dis[t] <= P_MAX * (1 - mode[t])
         prev = e_init if t == 0 else soc[t - 1]
         prob += soc[t] == prev + (ETA * chg[t] - dis[t] / ETA) * DT
+
+    if TERMINAL_SOC is not None:
+        prob += soc[n - 1] == TERMINAL_SOC
 
     status = prob.solve(pulp.PULP_CBC_CMD(msg=0))
     assert pulp.LpStatus[status] == "Optimal", f"求解失败: {pulp.LpStatus[status]}"
