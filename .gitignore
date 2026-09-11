@@ -8,3 +8,6 @@ wheels/
 
 # Virtual environments
 .venv
+
+# 02_forecast.py 分片并行的中间产物
+02_forecast_part_*.csv
