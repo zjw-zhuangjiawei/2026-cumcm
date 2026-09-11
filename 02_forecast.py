@@ -1,23 +1,28 @@
 """2026 年 CUMCM C 题 问题 2：用 LightGBM 分位数回归滚动外推负荷与光伏。
 
 输入 stable_02_combined.csv（附件 2 整理出的长表：time / load / photo_power），
-输出单一长表 02_forecast.csv，模仿 stable_03_pseudo_pred.csv 的组织方式，11 列：
+输出单一长表 02_forecast.csv，模仿 stable_03_pseudo_pred.csv 的组织方式：
 
     day, issue_day, horizon, slot, time,
-    load, photo_power, load_q16, load_q84, photo_power_q16, photo_power_q84
+    load, load_q16, load_q84,                       # 负荷 3 个分位
+    photo_power, photo_power_q05, _q16, _q30, _q70, _q84, _q95   # 光伏 7 个分位
 
 day 是预测目标日，issue_day 是发布日（= day − horizon），horizon ∈ {1, 2} 是外推步长，
 slot 是当天第几个 10 分钟格（0…143），time 是该格终点的时间戳（与输入同格式）。
-load / photo_power 是 q50（点预测），其余四列是 16% 与 84% 分位。
+不带后缀的列是 q50（点预测），其余是分位。
 
 **直接输出分位数而不是 (μ, σ)**：σ = (q84 − q16)/2 只在正态假设下才是标准差，
-下游若要用别的分布（光伏有界右偏，宜用 Beta），拿这个 σ 去拟合等于把正态假设
-一并塞进去，还丢掉了原分位数的信息。要 σ 的地方由 (q84 − q16)/2 现算。
+下游要用别的分布时拿这个 σ 去拟合等于把正态假设叠进去，还丢掉原分位数的信息。
+负荷近似正态，三个分位够用；光伏有界、右偏、昼夜突变，用 7 个分位才描述得动尾部。
+
+**日照窗外光伏分位压 0**：日照窗由近 SUN_SMOOTH 天实测首末出力格估计，窗外
+（再留 SUN_MARGIN 格余量）所有光伏分位置 0。这是物理约束不是偷看答案——太阳没出来
+就没有出力；不加这一条，分位数模型会在夜间给出 q84 ≈ 56 kW 的虚假出力。
 
 做法：
 
-1. 对 alpha = 0.16 / 0.50 / 0.84 各训一个 LightGBM 分位数回归模型，三分位单调化后
-   原样输出（中位数即点预测）。
+1. 对每个需要分位点各训一个 LightGBM 分位数回归模型（负荷 3 个、光伏 7 个），
+   分位单调化后原样输出（中位数即点预测）。
 2. **每天重训一次**，同一套权重外推两天：h=1 预测发布日当天，h=2 预测次日。
    起点 2025-02-01，之前 31 天只作训练冷启动。于是每个目标日会出现两行——
    自己发布的 h=1 与前一天发布的 h=2，后者更差，正是不确定性的来源。
@@ -58,10 +63,13 @@ WEEKEND_PENALTY = 30.0  # 相似日检索中工作日/周末不一致的惩罚�
 LAGS = (1, 2, 3, 7, 14)  # 同型日滞后天数
 ROLL_WINDOWS = (7, 14)  # 同型日滑动均值/标准差窗口
 DAY_WINDOWS = (1, 3, 7)  # 近几日全天统计窗口，给模型当前负荷/出力水平的背景
-QUANTILES = (0.16, 0.50, 0.84)  # 中位数 + 约 ±1σ
+# 负荷近似正态，三个分位够用；光伏有界、右偏、昼夜突变，给密集结点才描述得动尾部。
+LOAD_QUANTILES = (0.16, 0.50, 0.84)
+PV_QUANTILES = (0.05, 0.16, 0.30, 0.50, 0.70, 0.84, 0.95)
 
 SUN_THRESHOLD = 20.0  # 光伏低于它算"没出力" (kW)
 SUN_SMOOTH = 14  # 日照窗取近多少天的实测起止格均值
+SUN_MARGIN = 6  # 日照窗两端各留 1 小时余量，窗外才把光伏分位压到 0
 
 BASE_FEATURES = (
     *(f"lag_{lag}" for lag in LAGS),
@@ -93,6 +101,10 @@ SOLAR_FEATURES = ("sun_phase", "solar_sin", "solar_cos")
 
 def feature_names(solar: bool) -> tuple[str, ...]:
     return BASE_FEATURES + (SOLAR_FEATURES if solar else ())
+
+
+def quantile_levels(solar: bool) -> tuple[float, ...]:
+    return PV_QUANTILES if solar else LOAD_QUANTILES
 
 # LightGBM 原生接口（lgb.train），不经 lightgbm.sklearn——那条路要装 scikit-learn。
 PARAMS = {
@@ -229,7 +241,7 @@ def day_features(
 
 
 def quantiles(boosters: dict[float, lgb.Booster], X: np.ndarray) -> np.ndarray:
-    """预测并单调化三分位，返回 (3, n) 的 [q16, q50, q84]，负值截到 0。
+    """预测并单调化各分位，返回 (分位个数, n)，负值截到 0。
 
     输出保留分位数本身而不是换算成 (μ, σ)：σ = (q84−q16)/2 只在正态假设下才是标准差，
     下游若要拟合别的分布（如光伏的有界右偏用 Beta），拿 σ 去拟合等于把正态假设叠进去。
@@ -251,10 +263,11 @@ def rolling_forecast(
     horizon 超出数据范围的位置留 NaN。
     """
     n = len(days)
+    levels = quantile_levels(solar)
     y = values.ravel()
     work = values.copy()  # h=2 的特征缓冲：发布日的实际值临时换成 h=1 的预测值
     X = np.full((n * SLOTS, len(feature_names(solar))), np.nan)
-    out = {h: np.full((3, n * SLOTS), np.nan) for h in HORIZONS}
+    out = {h: np.full((len(levels), n * SLOTS), np.nan) for h in HORIZONS}
     issue = {i for i in range(start, n) if keep is None or keep(i)}
     assert issue, "该分片没有分到任何发布日"
     progress = 0
@@ -270,26 +283,35 @@ def rolling_forecast(
         data = lgb.Dataset(X[train_rows], label=y[train_rows], free_raw_data=True)
         boosters = {
             q: lgb.train({**PARAMS, "alpha": q}, data, num_boost_round=N_ROUNDS)
-            for q in QUANTILES
+            for q in levels
         }
+        mid = levels.index(0.50)
+
+        def predict_rows(feature_rows: np.ndarray, day: int) -> np.ndarray:
+            q = quantiles(boosters, feature_rows)
+            if solar:  # 日照窗外光伏恒为 0：物理约束，不是从当天实际值来的
+                rise, setting = sun_window(values, day)
+                outside = (SLOT_INDEX < rise - SUN_MARGIN) | (SLOT_INDEX > setting + SUN_MARGIN)
+                q[:, outside] = 0.0
+            return q
 
         rows = slice(i * SLOTS, (i + 1) * SLOTS)
         assert not np.isnan(X[rows]).any(), f"{days[i]} 的预测特征含缺失值"
-        out[1][:, rows] = quantiles(boosters, X[rows])
+        out[1][:, rows] = predict_rows(X[rows], i)
 
         if i + 1 < n:
-            work[i] = out[1][1, rows]  # 用 h=1 的中位数顶替发布日实际值
+            work[i] = out[1][mid, rows]  # 用 h=1 的中位数顶替发布日实际值
             X_next = day_features(work, days, i + 1, solar)
             work[i] = values[i]
             assert not np.isnan(X_next).any(), f"{days[i + 1]} 的外推特征含缺失值"
             rows_next = slice((i + 1) * SLOTS, (i + 2) * SLOTS)
-            out[2][:, rows_next] = quantiles(boosters, X_next)
+            out[2][:, rows_next] = predict_rows(X_next, i + 1)
 
         progress += 1
         if progress % 10 == 0:
             print(f"  已发布至 {days[i]}（第 {progress}/{len(issue)} 天）")
 
-    return {h: q.reshape(3, n, SLOTS) for h, q in out.items()}
+    return {h: q.reshape(len(levels), n, SLOTS) for h, q in out.items()}
 
 
 def slot_stamps(days: list[dt.date]) -> np.ndarray:
@@ -315,24 +337,23 @@ def write_long(
     ]
     target = [days[i + h - 1] for i, h in issues]
 
-    def concat(name: str, q_key: int) -> np.ndarray:
-        return np.concatenate([forecasts[name][h][q_key][i + h - 1].ravel() for i, h in issues])
+    def concat(name: str, level: float) -> np.ndarray:
+        key = quantile_levels(name == "photo_power").index(level)
+        return np.concatenate([forecasts[name][h][key][i + h - 1].ravel() for i, h in issues])
 
-    pl.DataFrame(
-        {
-            "day": np.repeat(np.array([d.isoformat() for d in target]), SLOTS),
-            "issue_day": np.repeat(np.array([days[i].isoformat() for i, _ in issues]), SLOTS),
-            "horizon": np.repeat(np.array([h for _, h in issues]), SLOTS),
-            "slot": np.tile(np.arange(SLOTS), len(issues)),
-            "time": slot_stamps(target),
-            "load": concat("load", 1),  # q50，点预测
-            "photo_power": concat("photo_power", 1),
-            "load_q16": concat("load", 0),
-            "load_q84": concat("load", 2),
-            "photo_power_q16": concat("photo_power", 0),
-            "photo_power_q84": concat("photo_power", 2),
-        }
-    ).write_csv(path)
+    columns = {
+        "day": np.repeat(np.array([d.isoformat() for d in target]), SLOTS),
+        "issue_day": np.repeat(np.array([days[i].isoformat() for i, _ in issues]), SLOTS),
+        "horizon": np.repeat(np.array([h for _, h in issues]), SLOTS),
+        "slot": np.tile(np.arange(SLOTS), len(issues)),
+        "time": slot_stamps(target),
+    }
+    for name in ("load", "photo_power"):
+        for level in quantile_levels(name == "photo_power"):
+            # 中位数就叫 load / photo_power，其余带分位后缀
+            label = name if level == 0.50 else f"{name}_q{round(level * 100):02d}"
+            columns[label] = concat(name, level)
+    pl.DataFrame(columns).write_csv(path)
     print(f"  {path}: {len(issues)} 次发布 × {SLOTS} 格 = {len(issues) * SLOTS} 行")
 
 
@@ -346,20 +367,24 @@ def report(
 ) -> None:
     """分步长打印 RMSE、惯性基准与偏置，用于核对外推质量。"""
     n = len(days)
+    levels = quantile_levels(name == "photo_power")
+    q16_key, mid, q84_key = (levels.index(x) for x in (0.16, 0.50, 0.84))
     for h in HORIZONS:
         rows = (  # 目标日序号 = 发布日 + h - 1，h=2 的矩阵按目标日索引
             np.array([i for i in range(start, n - h + 1) if keep is None or keep(i)]) + h - 1
         )
         if rows.size == 0:  # 该分片没有这个步长的预测
             continue
-        q16, est, q84 = forecasts[h][:, rows]
+        q = forecasts[h]
+        q16, est, q84 = q[q16_key, rows], q[mid, rows], q[q84_key, rows]
         real = values[rows]
         rmse = float(np.sqrt(((est - real) ** 2).mean()))
         inertia = float(np.sqrt(((values[rows - h] - real) ** 2).mean()))
         cover = float(((real >= q16) & (real <= q84)).mean())
         print(
             f"  {name} h={h}：RMSE {rmse:.1f} kW（{h} 日前惯性 {inertia:.1f} kW），"
-            f"偏置 {(est - real).mean():+.1f} kW，[q16, q84] 覆盖率 {cover:.3f}（理想 0.68）"
+            f"偏置 {(est - real).mean():+.1f} kW，[q16, q84] 覆盖率 {cover:.3f}（理想 0.68），"
+            f"平均半宽 {((q84 - q16) / 2).mean():.1f} kW"
         )
 
 
