@@ -3,7 +3,7 @@
 #SBATCH --array=0-9
 #SBATCH --cpus-per-task=1
 #SBATCH --mem=4G
-#SBATCH --time=00:30:00
+#SBATCH --time=01:30:00
 #SBATCH --output=logs/saa_%A_%a.out
 
 # 2026 CUMCM C 题 问题 2：SAA 批量求解。
@@ -13,8 +13,11 @@
 # 每个数组任务用不同种子独立跑一遍全年 SAA，得到 SAA 抽样误差的样本，进而给出
 # 目标值的均值与置信区间（SAA 的标准做法）。
 #
-# --cpus-per-task=1：HiGHS 的多线程对这类中小规模 MILP 无增益，实测 22 核与单核持平，
+# --cpus-per-task=1：HiGHS 的多线程对这类中小规模模型无增益，实测 22 核与单核持平，
 # 多要核只会白占队列资源。
+#
+# --time=01:30:00：02_saa.py 改成两阶段（储能逐情景、纯 LP）后单日约 1.5 s，
+# 365 天约 10 min，留足余量。
 
 set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:-$PWD}"

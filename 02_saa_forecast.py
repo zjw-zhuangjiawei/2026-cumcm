@@ -1,0 +1,52 @@
+"""2026 年 CUMCM C 题 问题 2：SAA 随机规划 + LightGBM 真实预测。
+
+02_saa.py 用 stable_02_pseudo_pred.csv 的均值与标准差抽情景，那是中心 7 天窗口的
+统计量，偷看了当天及之后 3 天。本脚本换成 02_forecast.py 的滚动预测：期望取分位
+数模型的中位数，标准差取 (q84 − q16) / 2，逐日只用发布日之前的信息。
+
+情景生成与单日求解直接复用 02_saa.py 的 make_saa_solver（对偶变量降方差 + scipy
+HiGHS 求解），输入是预测表给的 q16 / q50 / q84：负荷用正态拟合分位数，光伏用支撑
+[0, PV_CAP] 上、分位数匹配的 Beta。
+
+驱动方式与 02_saa.py 完全相同，三个环境变量 SAA_SEED / SAA_N_SCEN / SAA_OUT_FILE
+照旧生效，所以 run_saa.slurm 只需把执行的那行换成 `uv run --frozen python
+02_saa_forecast.py` 就能用来跑多种子的抽样误差估计。
+"""
+
+import importlib
+import os
+import time
+
+fpe = importlib.import_module("02_pe_forecast")
+saa = importlib.import_module("02_saa")
+
+OUT_FILE = "plan_02_saa_forecast.csv"
+
+
+def main() -> None:
+    seed = int(os.environ.get("SAA_SEED", saa.SEED))
+    n_scen = int(os.environ.get("SAA_N_SCEN", saa.N_SCEN))
+    out_file = os.environ.get("SAA_OUT_FILE", OUT_FILE)
+
+    fc = fpe.load_forecast()
+    load_mu, pv_mu = fc["load"], fc["photo_power"]
+    load_q = (fc["load_levels"], fc["load_q"])
+    pv_q = (fc["photo_power_levels"], fc["photo_power_q"])
+    assert fc["load_q"].min() >= 0 and fc["photo_power_q"].min() >= 0, "预测分位数出现负值"
+
+    print(
+        f"[SAA-FC] 预测来自 {fpe.FORECAST_FILE}（horizon = {fpe.HORIZON}），"
+        f"{len(load_mu)} 天；情景数 S = {n_scen}，随机种子 {seed}"
+    )
+    print(f"[SAA-FC] 负荷 [q16, q84] 平均半宽 {(fc['load_q84']-fc['load_q16']).mean()/2:,.1f} kW，"
+          f"光伏 {(fc['photo_power_q84']-fc['photo_power_q16']).mean()/2:,.1f} kW")
+
+    solver = saa.make_saa_solver(load_q, pv_q, n_scen, seed)
+    t0 = time.perf_counter()
+    fpe.pe.run(fc["price"], fc["time"], load_mu, pv_mu,
+               fc["load_real"], fc["photo_power_real"], out_file, "SAA-FC", solver=solver)
+    print(f"\n[SAA-FC] 全年求解用时 {time.perf_counter() - t0:,.0f} s")
+
+
+if __name__ == "__main__":
+    main()
