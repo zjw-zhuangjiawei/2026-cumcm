@@ -4,9 +4,15 @@
 光伏预报（附件 3），可以改还没执行的时段。我们自己的 02_forecast.py 每天只在 0:00
 发布一次，这份脚本回答的是：**新预报值不值得并进来，并多少**。
 
-输出 03_forecast.csv，列与 stable_03_pseudo_pred.csv 完全一致
-（day, issue_hour, slot, time, load_pred, load_std, photo_power_pred, photo_power_std），
-把 03_pe.py / 03_quantile.py 的 PRED_FILE 指过去就能跑。
+输出 03_forecast.csv，按 (day, issue_hour) 分组，每组给出当天剩余格子的分位数：
+
+    day, issue_hour, slot, time,
+    load_q16, load, load_q84,                       # 负荷 3 个分位（原样取自 02_forecast）
+    photo_power_q05, _q16, _q30, _q70, _q84, _q95, photo_power   # 光伏 7 个分位
+
+不给 (μ, σ)：σ = (q84−q16)/2 只在正态假设下才是标准差，光伏的分布有界、右偏，拿 σ
+去拟合等于把正态假设叠进去。消费端见 03_pe_forecast.py / 03_quantile_forecast.py /
+03_saa_forecast.py，它们按 (天数, 4, 144) 读成张量后喂给 03_pe.run()。
 
 **负荷不动**：附件 3 只报光伏，负荷没有第二个信息源。当天已实测的那部分负荷当然可以
 拿来做日内修正，但实测收益很小——用逐格因果 OLS 量过"今天已测窗口相对近 7 天同窗口的
@@ -57,8 +63,9 @@
   3. r1 / r3 / Q 的扩张窗口截至**发布日之前**，当期数据不参与定权。
 
 **覆盖范围**：2025-02-01 ~ 2025-12-31（我们自己的预测从 2 月 1 日起），共 334 天，每天
-4 个发布时刻 × 当天剩余格数 = 360 行。03_pe.py / 03_quantile.py 按 365 天断言，改用这份
-预测需要先去掉那个断言（或另写一个 03_pe_forecast.py，照 02_pe_forecast.py 的写法）。
+4 个发布时刻 × 当天剩余格数 = 360 行。03_pe.py / 03_quantile.py 按 365 天断言，读不了
+这份只有 334 天的表；消费端是另写的三个脚本（03_pe_forecast.py /
+03_quantile_forecast.py / 03_saa_forecast.py），它们自带按日期对齐的读取器。
 
 **已知局限**：
 
@@ -70,9 +77,12 @@
     的分位数本身就窄（全年覆盖率看着接近 0.68，是被夜间恒 0 的格子拉上去的），不是这里
     引入的。要修得在 02 那边做分位重标定，或在 03 里按历史残差的经验分位数重定标。
 
-用法：
+用法（先跑这一份，再跑下面三个消费端）：
 
-    uv run python 03_forecast.py
+    uv run python 03_forecast.py            # 写 03_forecast.csv
+    uv run python 03_pe_forecast.py         # 点估计策略
+    uv run python 03_quantile_forecast.py   # 负荷 80% 分位策略
+    uv run python 03_saa_forecast.py        # 分阶段随机规划
 """
 
 import numpy as np

@@ -200,12 +200,16 @@ def solve_day(
     load_m: np.ndarray,
     pv_m: np.ndarray,
     e_init: float,
+    day: int = 0,
     use_adjust: bool = True,
 ):
     """按 0:00 计划、6/12/18 调整的顺序求解一天。
 
     load_m / pv_m 是 (4, 144) 的逐发布时刻估计值。返回
     (buy_plan, buy_final, chg, dis, cur, soc)，均为长度 144 的数组（kW / kWh）。
+
+    day 为日序号，本函数不使用，仅为与 02_pe.solve_day / 02_saa.py 情景求解器的
+    统一签名保留——03_saa_forecast.py 的随机规划求解器要用它取当天的分位数。
 
     use_adjust=False 时只做 0:00 的计划、不看后续预报，用作"不引入其他时刻预报"
     的对照基线（题目要求分析是否需要调整购电策略）。此时 buy_final ≡ buy_plan。
@@ -240,16 +244,39 @@ def run(
     out_file: str,
     tag: str,
     use_adjust: bool = True,
+    solver=None,
+    price_real: np.ndarray | None = None,
 ) -> pl.DataFrame:
     """按给定的逐发布时刻估计值求解全年，并按实际值结算三类费用。
 
-    load_m / pv_m 为 (365, 4, 144)，策略之间的差别只体现在这两个张量的构造，
+    load_m / pv_m 为 (天数, 4, 144)，策略之间的差别只体现在这两个张量的构造，
     因此 03_quantile.py 复用本函数。out_file 为空串时只算不写。
+
+    price 是**决策口径**的电价：问题 3 是附件 1 的固定电价，形状 (144,)；问题 4 的
+    波动电价按日给出，形状 (天数, 144)。price_real 是**结算口径**的实际电价，形状
+    同上，缺省与 price 相同（问题 3 里电价事先已知，两个口径重合）。问题 4 只预测到
+    电价的中位数，实际按当天真实电价付款，两者必须分开算——计划购电费、调整相关费与
+    紧急购电费（按交易时刻电价的 5 倍）都走结算价。
 
     use_adjust=False 是"不引入其他时刻预报"的对照：只做 0:00 计划、不调整，
     因此调整相关费用为 0，紧急购电量按计划量结算。两者的差额就是调整策略的收益。
+
+    solver 为单日求解函数，签名 (price, load_m, pv_m, e_init, day, use_adjust)，
+    默认 solve_day。03_saa_forecast.py 传入分阶段随机规划求解器以复用本函数
+    （该求解器只用到各阶段的购电量）。
     """
+    if solver is None:
+        solver = solve_day
     n_days = len(load_m)
+
+    def daily(p, name: str) -> np.ndarray:
+        p = np.asarray(p, dtype=float)
+        assert p.ndim in (1, 2), f"{name} 的形状应为 (144,) 或 (天数, 144)"
+        return np.broadcast_to(p, (n_days, SLOTS))
+
+    price = daily(price, "price")
+    price_real = price if price_real is None else daily(price_real, "price_real")
+
     rows: list[tuple] = []
     plan_kwh = plan_cost = dev_cost = em_cost = em_kwh = cur_kwh = 0.0
     up_kwh = dn_kwh = 0.0
@@ -257,8 +284,8 @@ def run(
 
     for d in range(n_days):
         # 计划/调整只定购电量 buy 和弃光量 cur；充放电由实际调度按实际负荷/光伏重定。
-        buy_plan, buy, _, _, _, _ = solve_day(
-            price, load_m[d], pv_m[d], e_init, use_adjust
+        buy_plan, buy, _, _, _, _ = solver(
+            price[d], load_m[d], pv_m[d], e_init, d, use_adjust
         )
         chg, dis, cur, em, soc = pe.dispatch_realized(
             buy, load_real_m[d], pv_real_m[d], e_init
@@ -275,9 +302,10 @@ def run(
         dn_kwh += dn.sum() * DT
         cur_kwh += cur.sum()  # dispatch 已折算成 kWh
         em_kwh += em.sum()
-        plan_cost += float(np.sum(price * buy_plan * DT))
-        dev_cost += float(np.sum(price * (EXCESS_RATIO * up - BREACH_RATIO * dn) * DT))
-        em_cost += float(np.sum(price * em) * EMERGENCY_RATIO)
+        # 三类费用一律按结算价：问题 3 里两个口径重合，问题 4 里实际电价才是真付的钱
+        plan_cost += float(np.sum(price_real[d] * buy_plan * DT))
+        dev_cost += float(np.sum(price_real[d] * (EXCESS_RATIO * up - BREACH_RATIO * dn) * DT))
+        em_cost += float(np.sum(price_real[d] * em) * EMERGENCY_RATIO)
 
         date = ts[d * SLOTS][:10]
         for t in range(SLOTS):
