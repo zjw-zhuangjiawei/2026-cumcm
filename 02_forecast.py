@@ -18,7 +18,10 @@ load / photo_power 是期望（中位数），*_std 是标准差估计 (q84 − 
    自己发布的 h=1 与前一天发布的 h=2，后者更差，正是不确定性的来源。
 3. h=2 的特征不偷看发布日结束后的实际值：h=1 的预测值写回历史缓冲，供 h=2 的滞后、
    滑动统计、相似日样本使用，所以这是真正的外推两天。
-4. 训练样本的特征一律用实际值喂出来（发布当天之前的历史都是已知实际值），
+4. 光伏另加日照窗相位：由近 SUN_SMOOTH 天实测日出/日落格推出当天的日照窗，把窗内
+   位置归一化到 [0, 1] 后取半周期正弦（白天钟形）与余弦（窗内单调）。24 小时整周期
+   的 sin_time/cos_time 对只在白天非零的光伏几乎无分辨力，这才是它的日内先验。
+5. 训练样本的特征一律用实际值喂出来（发布当天之前的历史都是已知实际值），
    与 h=1 的预测口径一致。训练集是**截至发布日的全部历史**，不设滑动窗口——
    更长的样本量比"只看近期"更值钱。若日后发现远期季节干扰，再在 train_rows 上
    加一个窗口即可。
@@ -52,7 +55,10 @@ ROLL_WINDOWS = (7, 14)  # 同型日滑动均值/标准差窗口
 DAY_WINDOWS = (1, 3, 7)  # 近几日全天统计窗口，给模型当前负荷/出力水平的背景
 QUANTILES = (0.16, 0.50, 0.84)  # 中位数 + 约 ±1σ
 
-FEATURE_NAMES = (
+SUN_THRESHOLD = 20.0  # 光伏低于它算"没出力" (kW)
+SUN_SMOOTH = 14  # 日照窗取近多少天的实测起止格均值
+
+BASE_FEATURES = (
     *(f"lag_{lag}" for lag in LAGS),
     *(f"roll_{stat}_{w}" for w in ROLL_WINDOWS for stat in ("mean", "std")),
     *(f"day_{stat}_{w}" for w in DAY_WINDOWS for stat in ("mean", "std", "max")),
@@ -73,6 +79,15 @@ FEATURE_NAMES = (
     "season_sin",
     "season_cos",
 )
+
+# 光伏专用：sin_time/cos_time 是 24 小时整周期的，对只在白天非零的光伏分辨力很低。
+# 换成把**日照窗**（实测日出到日落）归一化到 [0, 1] 的相位，再取半周期正弦/余弦：
+# solar_sin 是白天的钟形（夜间恒 0），solar_cos 在窗内单调，用来给正午前后定位。
+SOLAR_FEATURES = ("sun_phase", "solar_sin", "solar_cos")
+
+
+def feature_names(solar: bool) -> tuple[str, ...]:
+    return BASE_FEATURES + (SOLAR_FEATURES if solar else ())
 
 # LightGBM 原生接口（lgb.train），不经 lightgbm.sklearn——那条路要装 scikit-learn。
 PARAMS = {
@@ -137,10 +152,25 @@ def similar_day_features(
     return seg.mean(axis=0), std
 
 
-def day_features(work: np.ndarray, days: list[dt.date], i: int) -> np.ndarray:
+def sun_window(work: np.ndarray, i: int) -> tuple[float, float]:
+    """第 i 天的日照窗（起止格序号）：近 SUN_SMOOTH 天实测日出/日落格的均值。
+
+    只看第 i 天之前的数据；样本不足时退回全天，等于说"这一天没有日照窗信息"。
+    """
+    lit = [np.flatnonzero(work[j] > SUN_THRESHOLD) for j in range(max(0, i - SUN_SMOOTH), i)]
+    lit = [idx for idx in lit if len(idx) >= 2]
+    if not lit:
+        return 0.0, float(SLOTS)
+    return float(np.mean([idx[0] for idx in lit])), float(np.mean([idx[-1] for idx in lit]))
+
+
+def day_features(
+    work: np.ndarray, days: list[dt.date], i: int, solar: bool = False
+) -> np.ndarray:
     """第 i 天的特征行，形状 (SLOTS, 特征数)。只读 work[:i]，因果。
 
-    work 中已被预测的位置是预测值，已过去且未预测的位置是实际值。
+    work 中已被预测的位置是预测值，已过去且未预测的位置是实际值。solar=True 时
+    附加日照窗相位特征（光伏专用）。
     """
     d = days[i]
     doy, dow = d.timetuple().tm_yday, d.weekday()
@@ -181,8 +211,16 @@ def day_features(work: np.ndarray, days: list[dt.date], i: int) -> np.ndarray:
             "season_cos": np.full(SLOTS, np.cos(2 * np.pi * (doy - 80) / 365.25)),
         }
     )
-    assert set(feats) == set(FEATURE_NAMES), "特征名与 FEATURE_NAMES 不一致"
-    return np.column_stack([feats[k] for k in FEATURE_NAMES])
+    if solar:
+        rise, setting = sun_window(work, i)
+        phase = np.clip((SLOT_INDEX - rise) / max(setting - rise, 1.0), 0.0, 1.0)
+        feats["sun_phase"] = phase
+        feats["solar_sin"] = np.sin(np.pi * phase)
+        feats["solar_cos"] = np.cos(np.pi * phase)
+
+    names = feature_names(solar)
+    assert set(feats) == set(names), "特征名与 feature_names() 不一致"
+    return np.column_stack([feats[k] for k in names])
 
 
 def quantiles(boosters: dict[float, lgb.Booster], X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -192,7 +230,7 @@ def quantiles(boosters: dict[float, lgb.Booster], X: np.ndarray) -> tuple[np.nda
 
 
 def rolling_forecast(
-    values: np.ndarray, days: list[dt.date], start: int, keep=None
+    values: np.ndarray, days: list[dt.date], start: int, keep=None, solar: bool = False
 ) -> dict[int, tuple[np.ndarray, np.ndarray]]:
     """逐日重训、每次外推 HORIZONS 天。
 
@@ -205,7 +243,7 @@ def rolling_forecast(
     n = len(days)
     y = values.ravel()
     work = values.copy()  # h=2 的特征缓冲：发布日的实际值临时换成 h=1 的预测值
-    X = np.full((n * SLOTS, len(FEATURE_NAMES)), np.nan)
+    X = np.full((n * SLOTS, len(feature_names(solar))), np.nan)
     out = {
         h: (np.full(n * SLOTS, np.nan), np.full(n * SLOTS, np.nan)) for h in HORIZONS
     }
@@ -214,7 +252,7 @@ def rolling_forecast(
     progress = 0
 
     for i in range(max(LAGS), max(issue) + 1):  # 前 max(LAGS) 天算不出滞后特征
-        X[i * SLOTS : (i + 1) * SLOTS] = day_features(values, days, i)
+        X[i * SLOTS : (i + 1) * SLOTS] = day_features(values, days, i, solar)
         if i not in issue:
             continue
 
@@ -233,7 +271,7 @@ def rolling_forecast(
 
         if i + 1 < n:
             work[i] = out[1][0][rows]  # 用 h=1 的预测值顶替发布日实际值
-            X_next = day_features(work, days, i + 1)
+            X_next = day_features(work, days, i + 1, solar)
             work[i] = values[i]
             assert not np.isnan(X_next).any(), f"{days[i + 1]} 的外推特征含缺失值"
             rows_next = slice((i + 1) * SLOTS, (i + 2) * SLOTS)
@@ -356,13 +394,13 @@ def main() -> None:
 
     print(
         f"{SRC}: {len(days)} 天 {days[0]} ~ {days[-1]}；外推 {len(days) - start} 天 "
-        f"{days[start]} ~ {days[-1]}，每天外推 {HORIZONS} 天，全历史训练，"
-        f"{len(FEATURE_NAMES)} 个特征 [{where}]"
+        f"{days[start]} ~ {days[-1]}，每天外推 {HORIZONS} 天，全历史训练 [{where}]"
     )
 
     results = {}
     for name, values in (("load", load), ("photo_power", pv)):
-        forecasts = rolling_forecast(values, days, start, keep)
+        solar = name == "photo_power"  # 日照窗相位只对光伏有意义
+        forecasts = rolling_forecast(values, days, start, keep, solar)
         issue = np.array([i for i in range(start, len(days)) if keep is None or keep(i)])
         for h, (median, spread) in forecasts.items():
             rows = issue[issue + h <= len(days)] + h - 1  # 目标日序号
@@ -371,6 +409,8 @@ def main() -> None:
             est, sig = median[rows], spread[rows]
             assert np.isfinite(est).all() and np.isfinite(sig).all(), f"{name} h={h} 含缺失值"
             assert est.min() >= 0 and sig.min() >= 0, f"{name} h={h} 出现负值"
+        print(f"  {name}: {len(feature_names(solar))} 个特征"
+              + ("（含日照窗相位）" if solar else ""))
         report(name, values, days, start, forecasts, keep)
         results[name] = forecasts
 
