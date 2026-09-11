@@ -219,6 +219,7 @@ def run(
     out_file: str,
     tag: str,
     solver=None,
+    price_real: np.ndarray | None = None,
 ) -> pl.DataFrame:
     """按给定的逐日负荷/光伏估计值求解全年计划，并按实际值结算紧急购电。
 
@@ -226,15 +227,29 @@ def run(
     实际值。策略之间的差别只体现在 load_m / pv_m 的构造（点估计、分位数、场景…），
     因此求解与结算共用本函数。
 
+    price 是**决策口径**的电价：问题 2 是附件 1 的固定电价，形状 (144,)；问题 4 的
+    波动电价按日给出，形状 (n_days, 144)。price_real 是**结算口径**的实际电价，形状
+    同上，缺省与 price 相同（问题 2 里电价事先已知，两个口径重合）。问题 4 只预测到
+    电价的中位数，实际按当天真实电价付款，两者必须分开算。
+
     跨日衔接用**实际**储电量：当天 24:00 电池里剩多少电是物理事实，次日 0:00 的
     计划必须按它来做，不能按前一天的计划值。
 
     solver 为单日求解函数，签名 (price, load, pv, e_init, day)，默认 solve_day。
-    02_saa.py 传入带情景的随机规划求解器以复用本函数。
+    02_saa.py 传入带情景的随机规划求解器以复用本函数（该求解器只用到第一阶段的 buy）。
     """
     if solver is None:
         solver = solve_day
     n_days = len(load_m)
+
+    def daily(p, name: str) -> np.ndarray:
+        p = np.asarray(p, dtype=float)
+        assert p.ndim in (1, 2), f"{name} 的形状应为 (144,) 或 (天数, 144)"
+        return np.broadcast_to(p, (n_days, SLOTS))
+
+    price = daily(price, "price")
+    price_real = price if price_real is None else daily(price_real, "price_real")
+
     rows: list[tuple] = []
     total_buy = total_em = total_cur = total_cost = total_em_cost = 0.0
     e_init = E_INIT  # 跨日衔接：当天 0:00 储电量 = 前一天 24:00 的实际储电量
@@ -242,7 +257,7 @@ def run(
     for d in range(n_days):
         load, pv = load_m[d], pv_m[d]
         # 计划只取购电量 buy；弃光、充放电、紧急购电全部由实际调度决定。
-        buy, _, _, _, _ = solver(price, load, pv, e_init, d)
+        buy, _, _, _, _ = solver(price[d], load, pv, e_init, d)
         chg, dis, cur, em, soc = dispatch_realized(
             buy, load_real_m[d], pv_real_m[d], e_init
         )
@@ -251,8 +266,8 @@ def run(
         total_buy += buy.sum() * DT
         total_em += em.sum()
         total_cur += cur.sum()  # dispatch 已折算成 kWh
-        total_cost += float(np.sum(price * buy * DT))
-        total_em_cost += float(np.sum(price * em) * EMERGENCY_RATIO)  # em 已是 kWh
+        total_cost += float(np.sum(price_real[d] * buy * DT))
+        total_em_cost += float(np.sum(price_real[d] * em) * EMERGENCY_RATIO)  # em 已是 kWh
 
         date = time[d * SLOTS][:10]  # 当天首行时间戳（00:10）属于该日
         for t in range(SLOTS):
@@ -302,11 +317,14 @@ def run(
     print(f"[{tag}] 弃光量 {total_cur:,.1f} kWh，期末储电量 {e_init:,.1f} kWh")
 
     print(f"\n表 3 指定日期紧急购电结果（{tag}）")
+    price_of_day = {time[d * SLOTS][:10]: price_real[d] for d in range(n_days)}
     for date in REPORT_DATES:
         day = out.filter(pl.col("date") == date)
         assert day.height == SLOTS, f"{date} 不在数据中"
         em_kwh = float(day["emergency_kwh"].sum())
-        em_cost = float(np.sum(price * day["emergency_kwh"].to_numpy()) * EMERGENCY_RATIO)
+        em_cost = float(
+            np.sum(price_of_day[date] * day["emergency_kwh"].to_numpy()) * EMERGENCY_RATIO
+        )
         print(f"  {date}  紧急购电量 {em_kwh:>9.1f} kWh   紧急购电费 {em_cost:>10.1f} 元   "
               f"计划购电量 {float(day['buy_kwh'].sum()):>9.1f} kWh")
 
