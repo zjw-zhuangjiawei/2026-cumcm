@@ -1,18 +1,23 @@
 """2026 年 CUMCM C 题 问题 2：用 LightGBM 分位数回归滚动外推负荷与光伏。
 
 输入 stable_02_combined.csv（附件 2 整理出的长表：time / load / photo_power），
-输出单一长表 02_forecast.csv，模仿 stable_03_pseudo_pred.csv 的组织方式，9 列：
+输出单一长表 02_forecast.csv，模仿 stable_03_pseudo_pred.csv 的组织方式，11 列：
 
-    day, issue_day, horizon, slot, time, load, photo_power, load_std, photo_power_std
+    day, issue_day, horizon, slot, time,
+    load, photo_power, load_q16, load_q84, photo_power_q16, photo_power_q84
 
 day 是预测目标日，issue_day 是发布日（= day − horizon），horizon ∈ {1, 2} 是外推步长，
 slot 是当天第几个 10 分钟格（0…143），time 是该格终点的时间戳（与输入同格式）。
-load / photo_power 是期望（中位数），*_std 是标准差估计 (q84 − q16) / 2。
+load / photo_power 是 q50（点预测），其余四列是 16% 与 84% 分位。
+
+**直接输出分位数而不是 (μ, σ)**：σ = (q84 − q16)/2 只在正态假设下才是标准差，
+下游若要用别的分布（光伏有界右偏，宜用 Beta），拿这个 σ 去拟合等于把正态假设
+一并塞进去，还丢掉了原分位数的信息。要 σ 的地方由 (q84 − q16)/2 现算。
 
 做法：
 
-1. 对 alpha = 0.16 / 0.50 / 0.84 各训一个 LightGBM 分位数回归模型：中位数作期望，
-   (q84 − q16) / 2 作标准差（预测误差近似正态，80% 区间半宽 ≈ 1σ）。
+1. 对 alpha = 0.16 / 0.50 / 0.84 各训一个 LightGBM 分位数回归模型，三分位单调化后
+   原样输出（中位数即点预测）。
 2. **每天重训一次**，同一套权重外推两天：h=1 预测发布日当天，h=2 预测次日。
    起点 2025-02-01，之前 31 天只作训练冷启动。于是每个目标日会出现两行——
    自己发布的 h=1 与前一天发布的 h=2，后者更差，正是不确定性的来源。
@@ -223,10 +228,15 @@ def day_features(
     return np.column_stack([feats[k] for k in names])
 
 
-def quantiles(boosters: dict[float, lgb.Booster], X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """预测并整理成 (期望, 标准差)：单调化三分位，中位数作期望，半宽作标准差。"""
+def quantiles(boosters: dict[float, lgb.Booster], X: np.ndarray) -> np.ndarray:
+    """预测并单调化三分位，返回 (3, n) 的 [q16, q50, q84]，负值截到 0。
+
+    输出保留分位数本身而不是换算成 (μ, σ)：σ = (q84−q16)/2 只在正态假设下才是标准差，
+    下游若要拟合别的分布（如光伏的有界右偏用 Beta），拿 σ 去拟合等于把正态假设叠进去。
+    需要 σ 的地方由 (q84−q16)/2 现算即可。
+    """
     preds = np.sort(np.vstack([b.predict(X) for b in boosters.values()]), axis=0)
-    return np.maximum(preds[1], 0.0), np.maximum((preds[2] - preds[0]) / 2.0, 0.0)
+    return np.maximum(preds, 0.0)
 
 
 def rolling_forecast(
@@ -244,9 +254,7 @@ def rolling_forecast(
     y = values.ravel()
     work = values.copy()  # h=2 的特征缓冲：发布日的实际值临时换成 h=1 的预测值
     X = np.full((n * SLOTS, len(feature_names(solar))), np.nan)
-    out = {
-        h: (np.full(n * SLOTS, np.nan), np.full(n * SLOTS, np.nan)) for h in HORIZONS
-    }
+    out = {h: np.full((3, n * SLOTS), np.nan) for h in HORIZONS}
     issue = {i for i in range(start, n) if keep is None or keep(i)}
     assert issue, "该分片没有分到任何发布日"
     progress = 0
@@ -267,24 +275,21 @@ def rolling_forecast(
 
         rows = slice(i * SLOTS, (i + 1) * SLOTS)
         assert not np.isnan(X[rows]).any(), f"{days[i]} 的预测特征含缺失值"
-        out[1][0][rows], out[1][1][rows] = quantiles(boosters, X[rows])
+        out[1][:, rows] = quantiles(boosters, X[rows])
 
         if i + 1 < n:
-            work[i] = out[1][0][rows]  # 用 h=1 的预测值顶替发布日实际值
+            work[i] = out[1][1, rows]  # 用 h=1 的中位数顶替发布日实际值
             X_next = day_features(work, days, i + 1, solar)
             work[i] = values[i]
             assert not np.isnan(X_next).any(), f"{days[i + 1]} 的外推特征含缺失值"
             rows_next = slice((i + 1) * SLOTS, (i + 2) * SLOTS)
-            out[2][0][rows_next], out[2][1][rows_next] = quantiles(boosters, X_next)
+            out[2][:, rows_next] = quantiles(boosters, X_next)
 
         progress += 1
         if progress % 10 == 0:
             print(f"  已发布至 {days[i]}（第 {progress}/{len(issue)} 天）")
 
-    return {
-        h: (median.reshape(n, SLOTS), spread.reshape(n, SLOTS))
-        for h, (median, spread) in out.items()
-    }
+    return {h: q.reshape(3, n, SLOTS) for h, q in out.items()}
 
 
 def slot_stamps(days: list[dt.date]) -> np.ndarray:
@@ -297,7 +302,7 @@ def write_long(
     path: str,
     days: list[dt.date],
     start: int,
-    forecasts: dict[str, dict[int, tuple[np.ndarray, np.ndarray]]],
+    forecasts: dict[str, dict[int, np.ndarray]],
     keep=None,
 ) -> None:
     """按 stable_03_pseudo_pred.csv 的组织方式写单表：一次发布一天 144 行，带步长。"""
@@ -310,8 +315,8 @@ def write_long(
     ]
     target = [days[i + h - 1] for i, h in issues]
 
-    def concat(name: str, h_key: int) -> np.ndarray:
-        return np.concatenate([forecasts[name][h][h_key][i + h - 1].ravel() for i, h in issues])
+    def concat(name: str, q_key: int) -> np.ndarray:
+        return np.concatenate([forecasts[name][h][q_key][i + h - 1].ravel() for i, h in issues])
 
     pl.DataFrame(
         {
@@ -320,10 +325,12 @@ def write_long(
             "horizon": np.repeat(np.array([h for _, h in issues]), SLOTS),
             "slot": np.tile(np.arange(SLOTS), len(issues)),
             "time": slot_stamps(target),
-            "load": concat("load", 0),
-            "photo_power": concat("photo_power", 0),
-            "load_std": concat("load", 1),
-            "photo_power_std": concat("photo_power", 1),
+            "load": concat("load", 1),  # q50，点预测
+            "photo_power": concat("photo_power", 1),
+            "load_q16": concat("load", 0),
+            "load_q84": concat("load", 2),
+            "photo_power_q16": concat("photo_power", 0),
+            "photo_power_q84": concat("photo_power", 2),
         }
     ).write_csv(path)
     print(f"  {path}: {len(issues)} 次发布 × {SLOTS} 格 = {len(issues) * SLOTS} 行")
@@ -334,7 +341,7 @@ def report(
     values: np.ndarray,
     days: list[dt.date],
     start: int,
-    forecasts: dict[int, tuple[np.ndarray, np.ndarray]],
+    forecasts: dict[int, np.ndarray],
     keep=None,
 ) -> None:
     """分步长打印 RMSE、惯性基准与偏置，用于核对外推质量。"""
@@ -345,12 +352,14 @@ def report(
         )
         if rows.size == 0:  # 该分片没有这个步长的预测
             continue
-        est, real = forecasts[h][0][rows], values[rows]
+        q16, est, q84 = forecasts[h][:, rows]
+        real = values[rows]
         rmse = float(np.sqrt(((est - real) ** 2).mean()))
         inertia = float(np.sqrt(((values[rows - h] - real) ** 2).mean()))
+        cover = float(((real >= q16) & (real <= q84)).mean())
         print(
             f"  {name} h={h}：RMSE {rmse:.1f} kW（{h} 日前惯性 {inertia:.1f} kW），"
-            f"偏置 {(est - real).mean():+.1f} kW，平均标准差 {forecasts[h][1][rows].mean():.1f} kW"
+            f"偏置 {(est - real).mean():+.1f} kW，[q16, q84] 覆盖率 {cover:.3f}（理想 0.68）"
         )
 
 
@@ -402,13 +411,15 @@ def main() -> None:
         solar = name == "photo_power"  # 日照窗相位只对光伏有意义
         forecasts = rolling_forecast(values, days, start, keep, solar)
         issue = np.array([i for i in range(start, len(days)) if keep is None or keep(i)])
-        for h, (median, spread) in forecasts.items():
+        for h, q in forecasts.items():
             rows = issue[issue + h <= len(days)] + h - 1  # 目标日序号
             if rows.size == 0:  # 末次发布的 h=2 外推越界
                 continue
-            est, sig = median[rows], spread[rows]
-            assert np.isfinite(est).all() and np.isfinite(sig).all(), f"{name} h={h} 含缺失值"
-            assert est.min() >= 0 and sig.min() >= 0, f"{name} h={h} 出现负值"
+            sub = q[:, rows]
+            assert np.isfinite(sub).all(), f"{name} h={h} 含缺失值"
+            assert sub.min() >= 0, f"{name} h={h} 出现负值"
+            assert (sub[0] <= sub[1] + 1e-9).all() and (sub[1] <= sub[2] + 1e-9).all(), \
+                f"{name} h={h} 三分位不单调"
         print(f"  {name}: {len(feature_names(solar))} 个特征"
               + ("（含日照窗相位）" if solar else ""))
         report(name, values, days, start, forecasts, keep)
