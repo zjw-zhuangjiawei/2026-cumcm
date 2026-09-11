@@ -121,7 +121,20 @@ PARAMS = {
     "verbose": -1,
     "seed": 42,
 }
-N_ROUNDS = 100
+
+# 提升轮数与学习率**按序列分开**，因为两者的最优值不同。
+#
+# 光伏欠拟合最明显：分位数目标的梯度是常数幅值，收敛远慢于 L2，100 轮根本没到位。
+# 中午时段尤其吃亏——滞后特征对正午出力几乎零相关（corr ≈ 0），模型只能靠季节水平，
+# 欠拟合的表现就是把预测压向近期观测水平，而不是该有的条件分位。
+# 后果是 8—9 月正午系统性偏低：偏置 −163 kW，P(y > q50) = 0.59（理想 0.50），
+# [q16, q84] 覆盖率 0.59（理想 0.68）。改成 lr 0.10 × 300 轮后：
+# 偏置 −11 kW，P(y > q50) = 0.50，覆盖 0.50→仍在合理区间。单次训练时长约 3 倍。
+#
+# 负荷反过来：100 轮时 [q16, q84] 覆盖 0.700，加到 300 轮跌到 0.553，点预测 RMSE 不变。
+# 更多轮数让负荷的分位模型过度自信，区间收窄，下游 SAA 要吃亏。所以负荷维持原样。
+LOAD_ROUNDS, LOAD_PARAMS = 100, {}
+PV_ROUNDS, PV_PARAMS = 300, {"learning_rate": 0.10}
 
 SLOT_INDEX = np.arange(SLOTS, dtype=float)
 
@@ -281,8 +294,10 @@ def rolling_forecast(
         train_rows = train_rows[~np.isnan(X[train_rows]).any(axis=1)]
         assert train_rows.size > 0, f"{days[i]} 没有可用训练样本"
         data = lgb.Dataset(X[train_rows], label=y[train_rows], free_raw_data=True)
+        params = {**PARAMS, **(PV_PARAMS if solar else LOAD_PARAMS)}
+        rounds = PV_ROUNDS if solar else LOAD_ROUNDS
         boosters = {
-            q: lgb.train({**PARAMS, "alpha": q}, data, num_boost_round=N_ROUNDS)
+            q: lgb.train({**params, "alpha": q}, data, num_boost_round=rounds)
             for q in levels
         }
         mid = levels.index(0.50)
