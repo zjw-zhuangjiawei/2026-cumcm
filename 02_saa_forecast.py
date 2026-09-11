@@ -41,11 +41,17 @@ def main() -> None:
     print(f"[SAA-FC] 负荷 [q16, q84] 平均半宽 {(fc['load_q84']-fc['load_q16']).mean()/2:,.1f} kW，"
           f"光伏 {(fc['photo_power_q84']-fc['photo_power_q16']).mean()/2:,.1f} kW")
 
-    solver = saa.make_saa_solver(load_q, pv_q, n_scen, seed)
+    record: list[float] = []
+    solver = saa.make_saa_solver(load_q, pv_q, n_scen, seed, record)
     t0 = time.perf_counter()
     fpe.pe.run(fc["price"], fc["time"], load_mu, pv_mu,
                fc["load_real"], fc["photo_power_real"], out_file, "SAA-FC", solver=solver)
     print(f"\n[SAA-FC] 全年求解用时 {time.perf_counter() - t0:,.0f} s")
+
+    # 模型自认 vs 实际结算：前者按"储能照情景内最优调度"评估缺口，后者走因果规则，
+    # 差额就是模型高估自身储能兜底能力的部分（口径不一致，见 02_optimize.md 4.2 节）。
+    print(f"[SAA-FC] 模型自认的全年费用 {sum(record):,.1f} 元"
+          f"（{len(record)} 天 LP 目标值之和；与上面按实际值结算的总购电费对照）")
 
 
 if __name__ == "__main__":

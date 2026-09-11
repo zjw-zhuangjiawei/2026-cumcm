@@ -153,6 +153,7 @@ def solve_day_saa(
     e_init: float,
     n_scen: int,
     seed: int,
+    record: list[float] | None = None,
 ):
     """求解单日两阶段随机规划，返回第一阶段决策。
 
@@ -283,21 +284,33 @@ def solve_day_saa(
     )
     assert np.abs(scenario_em - np.clip(short, 0.0, None)).max() < 1e-3, "紧急购电未取到缺口值"
 
+    # res.fun 是模型**自认**的当日费用：计划购电费 + 紧急购电费的样本均值（+ 可忽略的
+    # 吞吐惩罚）。它按"储能照情景内最优调度"评估缺口，而实际执行走 02_pe.dispatch_
+    # realized 的因果规则，两者必然有差——差额就是模型高估自己储能兜底能力的部分。
+    # record 收集逐日的它，供调用方汇总；不传则照旧丢弃。
+    if record is not None:
+        record.append(float(res.fun))
+
     nan = np.full(n, np.nan)
     return buy_v, nan, nan, nan, nan
 
 
-def make_saa_solver(load_q_m, pv_q_m, n_scen: int, seed: int):
+def make_saa_solver(
+    load_q_m, pv_q_m, n_scen: int, seed: int, record: list[float] | None = None
+):
     """返回 02_pe.run() 所需的单日求解器。
 
     load_q_m / pv_q_m 都是 (分位表, (K, 天数, 144) 分位值) 二元组；按日序号取当天
     切片，并派生独立随机流。
+
+    record 非空时，按调用顺序累积每天的 LP 目标值（模型自认费用）；调用方在 run()
+    之后对它求和，即可得到"模型自认的全年费用"，与实际结算值对照。
     """
 
     def solve(price, load, pv, e_init, day):
         load_q = (load_q_m[0], load_q_m[1][:, day])
         pv_q = (pv_q_m[0], pv_q_m[1][:, day])
-        return solve_day_saa(price, load_q, pv_q, e_init, n_scen, seed + day)
+        return solve_day_saa(price, load_q, pv_q, e_init, n_scen, seed + day, record)
 
     return solve
 
