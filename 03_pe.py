@@ -257,11 +257,11 @@ def run(
 
     for d in range(n_days):
         # 计划/调整只定购电量 buy 和弃光量 cur；充放电由实际调度按实际负荷/光伏重定。
-        buy_plan, buy, _, _, cur, _ = solve_day(
+        buy_plan, buy, _, _, _, _ = solve_day(
             price, load_m[d], pv_m[d], e_init, use_adjust
         )
-        chg, dis, em, soc = pe.dispatch_realized(
-            price, buy, load_real_m[d], pv_real_m[d], e_init
+        chg, dis, cur, em, soc = pe.dispatch_realized(
+            buy, load_real_m[d], pv_real_m[d], e_init
         )
         e_init = float(soc[-1])  # 次日 0:00 的储电量是实际值
 
@@ -273,7 +273,7 @@ def run(
         plan_kwh += buy_plan.sum() * DT
         up_kwh += up.sum() * DT
         dn_kwh += dn.sum() * DT
-        cur_kwh += cur.sum() * DT
+        cur_kwh += cur.sum()  # dispatch 已折算成 kWh
         em_kwh += em.sum()
         plan_cost += float(np.sum(price * buy_plan * DT))
         dev_cost += float(np.sum(price * (EXCESS_RATIO * up - BREACH_RATIO * dn) * DT))
@@ -296,7 +296,7 @@ def run(
                     round(float(em[t]), 4),
                     round(float(chg[t]) * DT, 4),
                     round(float(dis[t]) * DT, 4),
-                    round(float(cur[t]) * DT, 4),
+                    round(float(cur[t]), 4),
                     round(float(soc[t]), 4),
                 )
             )
