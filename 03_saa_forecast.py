@@ -67,7 +67,7 @@ OUT_FILE = "plan_03_saa_forecast.csv"
 TOL = 1e-6
 
 
-def stage_scenarios(z, u, load_q, pv_q, s):
+def stage_scenarios(z, u, load_q, pv_q, s, pv_cap: float = saa.PV_CAP):
     """把当天抽好的随机数切成第 s 格起的情景，返回 (load, pv) 各 (情景数, n)。
 
     load_q / pv_q 是**当天该发布时刻**的 (分位表, (K, 144) 分位值)，本函数只用 s 起的
@@ -92,8 +92,8 @@ def stage_scenarios(z, u, load_q, pv_q, s):
     us = u[:, s:]
     pv = np.concatenate(
         (
-            saa.quantile_sample(us, levels_p, values_p, saa.PV_CAP),
-            saa.quantile_sample(1.0 - us, levels_p, values_p, saa.PV_CAP),
+            saa.quantile_sample(us, levels_p, values_p, pv_cap),
+            saa.quantile_sample(1.0 - us, levels_p, values_p, pv_cap),
         ),
         axis=0,
     )
@@ -323,6 +323,7 @@ def solve_day_saa(
     n_scen: int,
     seed: int,
     use_adjust: bool = True,
+    pv_cap: float = saa.PV_CAP,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """按 0:00 计划、6/12/18 调整的顺序求解一天。
 
@@ -351,7 +352,8 @@ def solve_day_saa(
             # 上一阶段在 s−1 格末的储电量，逐情景承接（随机数按整天抽，情景是嵌套的）
             e0 = soc_prev[:, s - 1 - s_prev]
         load_s, pv_s = stage_scenarios(
-            z, u, (load_q_m[0], load_q_m[1][:, day, k]), (pv_q_m[0], pv_q_m[1][:, day, k]), s
+            z, u, (load_q_m[0], load_q_m[1][:, day, k]),
+            (pv_q_m[0], pv_q_m[1][:, day, k]), s, pv_cap,
         )
         buy, soc_prev = solve_stage_saa(
             price, load_s, pv_s, e0, None if k == 0 else buy_plan, s, n_scen
@@ -366,15 +368,22 @@ def solve_day_saa(
     return buy_plan, buy_final, nan, nan, nan, nan
 
 
-def make_saa_solver(load_q_m, pv_q_m, n_scen: int, seed: int):
+def make_saa_solver(
+    load_q_m, pv_q_m, n_scen: int, seed: int, pv_cap_m: np.ndarray | None = None
+):
     """返回 03_pe.run() 所需的单日求解器（签名与 03_pe.solve_day 一致）。
 
     求解器不读传进来的 load_m / pv_m——那两份是点估计，随机规划要的是分位数，
     因此改成按 day 索引直接取本闭包持有的分位张量。
+
+    pv_cap_m 是逐日的光伏抽样上界（见 02_saa.rolling_pv_cap），形状 (天数,)。
     """
 
     def solve(price, load_m, pv_m, e_init, day=0, use_adjust=True):
-        return solve_day_saa(price, load_q_m, pv_q_m, e_init, day, n_scen, seed, use_adjust)
+        cap = saa.PV_CAP if pv_cap_m is None else float(pv_cap_m[day])
+        return solve_day_saa(
+            price, load_q_m, pv_q_m, e_init, day, n_scen, seed, use_adjust, cap
+        )
 
     return solve
 
@@ -397,7 +406,14 @@ def main() -> None:
           f"光伏 {np.nanmean(fc['photo_power_q84'] - fc['photo_power_q16']) / 2:,.1f} kW")
     print("[SAA-FC3] 逐阶段两阶段随机规划：第一阶段只有购电量，储能/弃光/紧急购电逐情景最优")
 
-    solver = make_saa_solver(load_q_m, pv_q_m, n_scen, seed)
+    # 光伏抽样上界：1.1 × 发行时刻（当天 0:00）之前的历史最大实际出力。越界格数为 0
+    # 表示上界从不激活，结果与系数取值无关（见 02_saa.rolling_pv_cap）。
+    pv_cap_m = saa.rolling_pv_cap(fc["days"])
+    print(f"[SAA-FC3] 光伏防护上界 {saa.PV_CAP_MARGIN} × 发行日前历史最大出力，"
+          f"{pv_cap_m.min():,.0f} ~ {pv_cap_m.max():,.0f} kW；"
+          f"末段外推端点越界 {saa.pv_cap_hits(pv_q_m[0], pv_q_m[1], pv_cap_m)} 格")
+
+    solver = make_saa_solver(load_q_m, pv_q_m, n_scen, seed, pv_cap_m)
     t0 = time.perf_counter()
     out = pe3.run(fc["price"], fc["time"], fc["load"], fc["photo_power"],
                   fc["load_real"], fc["photo_power_real"], out_file, "SAA-FC3", solver=solver)

@@ -41,8 +41,15 @@ def main() -> None:
     print(f"[SAA-FC] 负荷 [q16, q84] 平均半宽 {(fc['load_q84']-fc['load_q16']).mean()/2:,.1f} kW，"
           f"光伏 {(fc['photo_power_q84']-fc['photo_power_q16']).mean()/2:,.1f} kW")
 
+    # 光伏抽样上界：1.1 × 发行时刻之前的历史最大实际出力（防末段斜率外推抽出非物理值）。
+    # 越界格数为 0 表示上界从不激活，结果与系数取值无关。
+    pv_cap_m = saa.rolling_pv_cap(fc["issue_days"])
+    print(f"[SAA-FC] 光伏防护上界 {saa.PV_CAP_MARGIN} × 发行日前历史最大出力，"
+          f"{pv_cap_m.min():,.0f} ~ {pv_cap_m.max():,.0f} kW；"
+          f"末段外推端点越界 {saa.pv_cap_hits(pv_q[0], pv_q[1], pv_cap_m)} 格")
+
     record: list[float] = []
-    solver = saa.make_saa_solver(load_q, pv_q, n_scen, seed, record)
+    solver = saa.make_saa_solver(load_q, pv_q, n_scen, seed, record, pv_cap_m)
     t0 = time.perf_counter()
     fpe.pe.run(fc["price"], fc["time"], load_mu, pv_mu,
                fc["load_real"], fc["photo_power_real"], out_file, "SAA-FC", solver=solver)

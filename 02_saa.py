@@ -76,6 +76,11 @@ pe = importlib.import_module("02_pe")
 
 N_SCEN = 50  # 每天抽样情景数 S（须为偶数，对偶变量成对使用）
 PV_CAP = 10216.0  # 附件 2 光伏出力的实测最大值 (kW)，作分位数采样上界
+# 滚动预测支线不用上面的固定值，改用"发行时刻之前的历史最大实际出力 × 系数"：固定值
+# 是全年实测极值，而滚动支线的信息集只到发布日，用它是偷看未来。系数 1.1 取的是覆盖
+# 实测最大比值（外推端点 / 历史最大出力，03 支线为 1.073）的最小圆整值；它是防护上界，
+# 不是装机容量（题目未给），也不参与标定——全年越界 0 格，取值不影响任何结果。
+PV_CAP_MARGIN = 1.1
 
 # 储能吞吐的微小惩罚（元/kWh），只为消解退化解：目标里"同充同放"与"放电+弃光"完全等价
 # （前者在平衡式中净贡献为 0，只让 SOC 掉 (η−1/η)·δ·Δ），不惩罚的话 LP 可能返回同充同放
@@ -116,11 +121,54 @@ def quantile_sample(u: np.ndarray, levels, values, cap: float = np.inf) -> np.nd
     return np.clip(q, 0.0, cap)
 
 
+def rolling_pv_cap(
+    issue_days: list[str], margin: float = PV_CAP_MARGIN
+) -> np.ndarray:
+    """按发行日给出光伏抽样的防护上界：margin × 发行时刻之前的历史最大实际出力。
+
+    发行日 d 的 0:00 还不知道 d 当天的实际出力，所以历史只取**严格早于 d 的整日**，
+    与滚动预测的信息集一致。返回形状 (len(issue_days),)，可直接按天索引。
+    历史为空（序列首日）时上界为 0，调用方需自行确认该日不在滚动支线的覆盖范围内。
+    """
+    real = pl.read_csv(pe.REAL_FILE)
+    daily = (
+        real.with_columns(pl.col("time").str.slice(0, 10).alias("day"))
+        .group_by("day")
+        .agg(pl.col("photo_power").max())
+        .sort("day")
+    )
+    hist = dict(
+        zip(
+            daily["day"].to_list(),
+            daily["photo_power"].cum_max().shift(1).fill_null(0.0).to_list(),
+        )
+    )
+    missing = sorted({d for d in issue_days if d not in hist})
+    assert not missing, f"发行日不在实际出力序列里：{missing[:3]}"
+    return margin * np.array([hist[d] for d in issue_days], dtype=float)
+
+
+def pv_cap_hits(levels, values, caps) -> int:
+    """统计末段外推端点越过防护上界的格数。
+
+    为 0 表示上界只起防护作用：分段线性分位数函数在末端结点以上按斜率外推，取值上确界
+    就是 u = 1 处的端点，端点不越界则抽样值也不越界，clip 分支从不激活、结果与上界无关。
+    caps 按 values 的第 1 维（天）对齐，可广播到 (K, 天, ...) 的任意后缀。
+    """
+    levels = np.asarray(levels, dtype=float)
+    values = np.asarray(values, dtype=float)
+    q_lo, q_hi = values[-2], values[-1]
+    top = q_hi + (1.0 - levels[-1]) / (levels[-1] - levels[-2]) * (q_hi - q_lo)
+    cap = np.asarray(caps, dtype=float).reshape((1,) + np.shape(caps) + (1,) * (top.ndim - 1))
+    return int(np.nansum(top > cap))
+
+
 def sample_scenarios(
     load_q: tuple[tuple[float, ...], np.ndarray],
     pv_q: tuple[tuple[float, ...], np.ndarray],
     n_scen: int,
     seed: int,
+    pv_cap: float = PV_CAP,
 ) -> tuple[np.ndarray, np.ndarray]:
     """按分位数抽 n_scen 组情景，返回 (n_scen, 144) 的负荷与光伏矩阵（kW）。
 
@@ -129,7 +177,7 @@ def sample_scenarios(
     负荷：正态假设，中心取**中位数 q50**，σ = (q84−q16)/(2 z_0.84)（两侧平均）。
     中位数是模型直接给的点估计，比 (q16+q84)/2 稳；正态假设下两者本应相等，用哪个
     都行，定下来是为了让 02_quantile_pe_forecast.py 用同一对参数。
-    光伏：直接对分位数函数采样（见 quantile_sample），上端截到 PV_CAP。
+    光伏：直接对分位数函数采样（见 quantile_sample），上端截到 pv_cap。
 
     用**对偶变量**降方差：负荷取 z 与 −z，光伏取 u 与 1−u 的分位（情景数须为偶数）。
     """
@@ -148,8 +196,8 @@ def sample_scenarios(
     u = rng.random((half, p_values.shape[-1]))
     pv = np.concatenate(
         (
-            quantile_sample(u, p_levels, p_values, PV_CAP),
-            quantile_sample(1.0 - u, p_levels, p_values, PV_CAP),
+            quantile_sample(u, p_levels, p_values, pv_cap),
+            quantile_sample(1.0 - u, p_levels, p_values, pv_cap),
         ),
         axis=0,
     )
@@ -298,6 +346,7 @@ def solve_day_saa(
     n_scen: int,
     seed: int,
     record: list[float] | None = None,
+    pv_cap: float = PV_CAP,
 ):
     """求解单日两阶段随机规划，返回第一阶段决策。
 
@@ -311,7 +360,7 @@ def solve_day_saa(
     来自缓存，不持有跨天的状态。
     """
     n = len(price)
-    load_s, pv_s = sample_scenarios(load_q, pv_q, n_scen, seed)
+    load_s, pv_s = sample_scenarios(load_q, pv_q, n_scen, seed, pv_cap)
 
     m = _model(n, n_scen)
     _set_price(m, np.asarray(price, dtype=float))
@@ -356,7 +405,12 @@ def solve_day_saa(
 
 
 def make_saa_solver(
-    load_q_m, pv_q_m, n_scen: int, seed: int, record: list[float] | None = None
+    load_q_m,
+    pv_q_m,
+    n_scen: int,
+    seed: int,
+    record: list[float] | None = None,
+    pv_cap_m: np.ndarray | None = None,
 ):
     """返回 02_pe.run() 所需的单日求解器。
 
@@ -365,12 +419,16 @@ def make_saa_solver(
 
     record 非空时，按调用顺序累积每天的 LP 目标值（模型自认费用）；调用方在 run()
     之后对它求和，即可得到"模型自认的全年费用"，与实际结算值对照。
+
+    pv_cap_m 是逐日的光伏抽样上界（见 rolling_pv_cap），形状 (天数,)；不传则用固定的
+    PV_CAP（伪预测基线，那份数据本来就偷看了当天，上界无妨）。
     """
 
     def solve(price, load, pv, e_init, day):
         load_q = (load_q_m[0], load_q_m[1][:, day])
         pv_q = (pv_q_m[0], pv_q_m[1][:, day])
-        return solve_day_saa(price, load_q, pv_q, e_init, n_scen, seed + day, record)
+        cap = PV_CAP if pv_cap_m is None else float(pv_cap_m[day])
+        return solve_day_saa(price, load_q, pv_q, e_init, n_scen, seed + day, record, cap)
 
     return solve
 

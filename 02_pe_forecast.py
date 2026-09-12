@@ -62,7 +62,15 @@ def load_forecast(horizon: int = HORIZON) -> dict:
     expected = real["time"].to_numpy()[rows[:, None] * pe.SLOTS + slots].ravel().tolist()
     assert time == expected, "预测与实际值的时段戳没对齐"
 
-    out = {"price": price, "time": time}
+    # issue_days 与 days 逐日对齐（预测表按 issue_day 排序）：SAA 支线用它取光伏抽样
+    # 上界——发行日之前的实际出力才是发布时刻可得的信息。
+    out = {
+        "price": price,
+        "time": time,
+        "days": days,
+        "issue_days": pred["issue_day"].unique(maintain_order=True).to_list(),
+    }
+    assert len(out["issue_days"]) == len(days), "目标日与发行日数量不一致"
     for name in ("load", "photo_power"):
         # 分位表从列名读：中位数那一列就叫 load / photo_power，其余是 _q16 / _q05 …
         levels = tuple(

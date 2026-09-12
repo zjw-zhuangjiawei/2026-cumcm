@@ -53,8 +53,14 @@ def main() -> None:
     print(f"[SAA-04-2] 电价 q50 均值 {price.mean():.4f} 元/kWh，"
           f"实际均值 {price_real.mean():.4f} 元/kWh；情景数 S = {n_scen}，随机种子 {seed}")
 
+    # 光伏抽样上界同 02_saa_forecast.py：1.1 × 发行日前历史最大出力，口径一致
+    pv_cap_m = saa.rolling_pv_cap(fc["issue_days"])
+    print(f"[SAA-04-2] 光伏防护上界 {saa.PV_CAP_MARGIN} × 发行日前历史最大出力，"
+          f"{pv_cap_m.min():,.0f} ~ {pv_cap_m.max():,.0f} kW；"
+          f"末段外推端点越界 {saa.pv_cap_hits(pv_q[0], pv_q[1], pv_cap_m)} 格")
+
     record: list[float] = []
-    solver = saa.make_saa_solver(load_q, pv_q, n_scen, seed, record)
+    solver = saa.make_saa_solver(load_q, pv_q, n_scen, seed, record, pv_cap_m)
     t0 = time.perf_counter()
     out = fpe.pe.run(
         price, fc["time"], fc["load"], fc["photo_power"],
