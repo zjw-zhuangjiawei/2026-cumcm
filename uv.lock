@@ -13,7 +13,7 @@ resolution-markers = [
 [[package]]
 name = "2026-cumcm"
 version = "0.1.0"
-source = { editable = "." }
+source = { virtual = "." }
 dependencies = [
     { name = "highspy" },
     { name = "ipykernel" },
