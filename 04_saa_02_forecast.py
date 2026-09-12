@@ -13,8 +13,7 @@
 紧急购电费按**实际电价**结算——紧急购电按交易时刻实际电价的 5 倍。
 
 驱动方式与 02_saa_forecast.py 相同，SAA_SEED / SAA_N_SCEN / SAA_OUT_FILE 三个环境变量
-照旧生效，run_saa.slurm 把执行的那行换成 `uv run --frozen python 04_saa_02_forecast.py`
-即可用来跑多种子的抽样误差估计。
+照旧生效，在命令行前加上即可覆盖；默认 S = 50、单一种子 20260910。
 
 用法：
 

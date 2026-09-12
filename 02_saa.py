@@ -33,7 +33,7 @@ buy_t 出现在每个情景的平衡式里，所以"多买一点对冲预测误�
 的吞吐惩罚消解退化：`chg = dis = δ` 在平衡式里净贡献为 0、只让 SOC 掉 (η−1/η)·δ·Δ，
 与"放电 + 弃光"在目标上完全等价，所以 LP 可能返回同充同放的顶点（实测换成 Beta
 情景后确实出现过）。惩罚量级 1e-4 元/kWh，相对 5 倍紧急购电电价可忽略，不足以改变
-有意义的决策，只把退化解推开。这样模型是纯 LP，单日 1.5 s、全年（334 天）约 8 min。
+有意义的决策，只把退化解推开。这样模型是纯 LP，单日约 1.3 s、全年（334 天）约 7 min。
 模型内部的弃光同理：日末"充电"与"弃光"是同价解，但两者对 buy 与 em 的影响完全相同，
 而真正被执行的只有 buy，实际弃光由 dispatch_realized 决定（有盈余先充、充不下才弃）。
 
@@ -46,8 +46,18 @@ buy_t 出现在每个情景的平衡式里，所以"多买一点对冲预测误�
 分位数策略是两阶段模型的一个手工代理：它用"负荷上移 z_0.8 σ"近似最优对冲。
 SAA 直接优化期望总费用，因此无需再猜分位点。
 
-**求解器**：模型直接用 scipy.sparse 装配成稀疏矩阵交给 HiGHS（`scipy.optimize.linprog`），
-不经 PuLP 的对象层。变量数约 1 + 4.2·S 万，S=50 时单日 1.9 s。
+**求解器**：模型用 scipy.sparse 装配成稀疏矩阵，经 highspy 直连 HiGHS——不经 PuLP 的对象
+层，也不经 `scipy.optimize.linprog` 的每次重建。变量数 144 + 5·144·S。矩阵结构逐日完全
+不变（只有情景值、日初储电量与电价在变），所以模型按 (144, S) 只装配一次、逐日只改右端项
+与电价系数，HiGHS 沿用上一次的基热启动。实测 S = 50 单日 2.5 s → 1.3 s，S = 200 单日
+70 s → 24 s（每天序列的第一天仍是冷启动，没有热启动可言）。情景数越大，热启动省的越多。
+
+**与 `linprog` 口径的差异**：同一个求解器、同一个模型，逐日目标值一致；热启动的枢轴路径
+不同，退化顶点可能落在别处。附件 1 的电价里有重复值（0.4311、0.4333 各出现两次），同价
+两个时段之间搬移电量不改变模型目标值，于是 LP 有整片等价最优面。实测全年 334 天里 4 天、
+8 个时段落在另一个顶点：计划购电量与弃光量逐位相同，紧急购电 +0.17 kWh（+0.0001%），
+全年总购电费 +0.8 元。要锁死顶点得给 buy 加一条按时间递增的 ε 微惩罚（同 THROUGHPUT_
+PENALTY 的思路），本轮没加。
 
 求解与评估复用 02_pe.run()，只有单日求解器不同。
 """
@@ -56,10 +66,10 @@ import importlib
 import os
 import time
 
+import highspy
 import numpy as np
 import polars as pl
 import scipy.sparse as sp
-from scipy.optimize import linprog
 from scipy.stats import norm
 
 pe = importlib.import_module("02_pe")
@@ -146,6 +156,140 @@ def sample_scenarios(
     return load, pv
 
 
+# 单日模型按 (时段数, 情景数) 缓存：矩阵结构逐日完全一样，逐日变的只有右端项与电价
+# 系数，所以只装配一次，之后交给 HiGHS 沿用上一次的基热启动。实测 S = 200 时单日
+# 70 s → 24 s，S = 50 时 2.5 s → 1.3 s（第一天仍冷启动）。
+_MODELS: dict[tuple[int, int], dict] = {}
+
+
+def _model(n: int, n_scen: int) -> dict:
+    """装配（或取回）(n, n_scen) 的 HiGHS 模型。
+
+    变量按块排列：buy | （每情景）chg | dis | cur | soc | em，约束每情景 2n 行——前 n 行
+    是功率平衡（不等式），后 n 行是储电量递推（等式）。逐日会变的三处：
+      1. 平衡式右端 DT·(load_s − pv_s)；
+      2. 储电量递推在 t = 0 的右端 e_init（其余为 0）；
+      3. 目标里 buy 与 em 的系数（问题 4 电价逐日变，问题 2 不变）。
+    矩阵本身与变量界一次定死，逐日只改这三处。装配用向量化索引，不再逐情景循环。
+    """
+    key = (n, n_scen)
+    cached = _MODELS.get(key)
+    if cached is not None:
+        return cached
+
+    s_idx = np.repeat(np.arange(n_scen), n)
+    t_idx = np.tile(np.arange(n), n_scen)
+    buy = t_idx
+    chg = n + s_idx * 4 * n + t_idx
+    dis = chg + n
+    cur = chg + 2 * n
+    soc = chg + 3 * n
+    em = n + 4 * n * n_scen + s_idx * n + t_idx
+    bal = s_idx * 2 * n + 2 * t_idx  # 功率平衡行
+    socrow = bal + 1  # 储电量递推行
+
+    nvar = n + 4 * n * n_scen + n * n_scen
+    cost = np.zeros(nvar)  # buy 与 em 的系数逐日由 _set_price 写入
+    cost[chg] = cost[dis] = THROUGHPUT_PENALTY * pe.DT  # 吞吐惩罚与电价无关，一次定死
+    lower = np.zeros(nvar)
+    upper = np.full(nvar, np.inf)
+    upper[chg] = pe.P_MAX
+    upper[dis] = pe.P_MAX
+    lower[soc] = pe.E_MIN
+    upper[soc] = pe.E_MAX
+
+    # 平衡式（行 bal）：em 系数为正，求解器会把它压到下界，即
+    # em_{s,t} = max(0, (load + chg - pv - dis - buy + cur)·Δ)，无需再写 max。
+    # buy 出现在每个情景里，所以"多买一点对冲"直接体现为各情景缺口同时变小。
+    rows = [bal, bal, bal, bal, bal, socrow, socrow, socrow, socrow[t_idx > 0]]
+    cols = [em, chg, dis, cur, buy, soc, chg, dis, soc[t_idx > 0] - 1]
+    vals = [
+        np.ones_like(bal, dtype=float),
+        np.full(bal.size, -pe.DT),
+        np.full(bal.size, pe.DT),
+        np.full(bal.size, -pe.DT),
+        np.full(bal.size, pe.DT),
+        np.ones_like(bal, dtype=float),
+        np.full(bal.size, -pe.ETA * pe.DT),
+        np.full(bal.size, pe.DT / pe.ETA),
+        np.full((t_idx > 0).sum(), -1.0),  # 递推里的 soc_{t-1}
+    ]
+    A = sp.coo_matrix(
+        (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+        shape=(2 * n * n_scen, nvar),
+    ).tocsc()
+
+    row_lower = np.zeros(2 * n * n_scen)
+    row_upper = np.full(2 * n * n_scen, np.inf)
+    row_upper[socrow] = 0.0  # 递推是等式；t = 0 那行的右端逐日由 _set_rhs 改成 e_init
+
+    h = highspy.Highs()
+    h.setOptionValue("output_flag", False)
+    lp = highspy.HighsLp()
+    lp.num_col_ = nvar
+    lp.num_row_ = 2 * n * n_scen
+    lp.col_cost_ = cost
+    lp.col_lower_ = lower
+    lp.col_upper_ = upper
+    lp.row_lower_ = row_lower
+    lp.row_upper_ = row_upper
+    lp.a_matrix_.format_ = highspy.MatrixFormat.kColwise
+    lp.a_matrix_.start_ = A.indptr
+    lp.a_matrix_.index_ = A.indices
+    lp.a_matrix_.value_ = A.data
+    h.passModel(lp)
+
+    # 逐日要改边界的行：全部平衡行 + 每个情景 t = 0 的递推行。按这个顺序预分配缓冲区，
+    # 每天只写数组、不做装配。
+    t0rows = np.arange(0, 2 * n * n_scen, 2 * n) + 1
+    movers = np.concatenate([bal, t0rows]).astype(np.int32)
+    model = {
+        "h": h,
+        "n": n,
+        "n_scen": n_scen,
+        "nbal": bal.size,
+        "movers": movers,
+        "lo": np.empty(movers.size),
+        "up": np.full(movers.size, np.inf),  # 平衡行上界恒为 +∞，只改 t = 0 递推行的右端
+        "em_col": em.astype(np.int32),
+        "t_idx": t_idx,
+        "price": None,
+        "chg": chg,
+        "dis": dis,
+        "cur": cur,
+        "soc": soc,
+        "em": em,
+    }
+    _MODELS[key] = model
+    return model
+
+
+def _set_rhs(m: dict, load_s: np.ndarray, pv_s: np.ndarray, e_init: float) -> None:
+    """按当天情景与日初储电量改右端项：平衡行下界、t = 0 递推行的左右端。"""
+    lo, up = m["lo"], m["up"]
+    lo[: m["nbal"]] = pe.DT * (load_s - pv_s).ravel()
+    lo[m["nbal"] :] = up[m["nbal"] :] = e_init
+    m["h"].changeRowsBounds(m["movers"].size, m["movers"], lo, up)
+
+
+def _set_price(m: dict, price: np.ndarray) -> None:
+    """改目标里 buy 与 em 的系数。问题 2 电价每天相同，这里直接短路返回。
+
+    只改系数不动结构，之前那个基仍然可行，HiGHS 照样热启动——问题 4 的波动电价靠这条。
+    """
+    if m["price"] is not None and np.array_equal(m["price"], price):
+        return
+    n, n_scen = m["n"], m["n_scen"]
+    h = m["h"]
+    h.changeColsCost(n, np.arange(n, dtype=np.int32), price * pe.DT)
+    h.changeColsCost(
+        n * n_scen,
+        m["em_col"],
+        (pe.EMERGENCY_RATIO / n_scen) * price[m["t_idx"]],
+    )
+    m["price"] = np.array(price, dtype=float)
+
+
 def solve_day_saa(
     price: np.ndarray,
     load_q: tuple[tuple[float, ...], np.ndarray],
@@ -162,114 +306,30 @@ def solve_day_saa(
     但后四者是情景量、没有唯一的日前值，一律填 NaN——实际充放电由 02_pe.dispatch_
     realized 按实际值逐格反馈决定，本模型只负责给 buy 定一个对冲预测误差的量。
 
-    变量按块排列：buy | （每情景）chg | dis | cur | soc | em，于是约束矩阵可以
-    直接用稀疏三元组装配，不必经过建模对象的中间层。
+    变量按块排列：buy | （每情景）chg | dis | cur | soc | em。矩阵通过 _model() 按
+    (n, n_scen) 缓存，逐日只改右端项与电价系数——这个方法本身是可重入的，索引数组全部
+    来自缓存，不持有跨天的状态。
     """
     n = len(price)
     load_s, pv_s = sample_scenarios(load_q, pv_q, n_scen, seed)
 
-    def chg(s: int, t: int) -> int:
-        return n + s * 4 * n + t
+    m = _model(n, n_scen)
+    _set_price(m, np.asarray(price, dtype=float))
+    _set_rhs(m, load_s, pv_s, e_init)
+    h = m["h"]
+    h.run()
+    status = h.getModelStatus()
+    assert status == highspy.HighsModelStatus.kOptimal, f"求解失败: {status}"
 
-    def dis(s: int, t: int) -> int:
-        return n + s * 4 * n + n + t
-
-    def cur(s: int, t: int) -> int:
-        return n + s * 4 * n + 2 * n + t
-
-    def soc(s: int, t: int) -> int:
-        return n + s * 4 * n + 3 * n + t
-
-    def em(s: int, t: int) -> int:
-        return n + 4 * n * n_scen + s * n + t
-
-    nvar = n + 4 * n * n_scen + n * n_scen
-
-    # ---- 目标：计划购电费（元）+ 紧急购电费的样本均值（元） ----
-    cost = np.zeros(nvar)
-    cost[:n] = price * pe.DT
-    for s in range(n_scen):
-        cost[em(s, 0) : em(s, n)] = pe.EMERGENCY_RATIO * price / n_scen
-        cost[chg(s, 0) : chg(s, n)] = THROUGHPUT_PENALTY * pe.DT
-        cost[dis(s, 0) : dis(s, n)] = THROUGHPUT_PENALTY * pe.DT
-
-    # ---- 变量界 ----
-    lower = np.zeros(nvar)
-    upper = np.full(nvar, np.inf)
-    for s in range(n_scen):
-        upper[chg(s, 0) : chg(s, n)] = pe.P_MAX
-        upper[dis(s, 0) : dis(s, n)] = pe.P_MAX
-        lower[soc(s, 0) : soc(s, n)] = pe.E_MIN
-        upper[soc(s, 0) : soc(s, n)] = pe.E_MAX
-
-    rows: list[int] = []
-    cols: list[int] = []
-    vals: list[float] = []
-    con_lb: list[float] = []
-    con_ub: list[float] = []
-
-    def add_row(entries: list[tuple[int, float]], low: float, high: float) -> None:
-        r = len(con_lb)
-        for j, v in entries:
-            rows.append(r)
-            cols.append(j)
-            vals.append(v)
-        con_lb.append(low)
-        con_ub.append(high)
-
-    for s in range(n_scen):
-        for t in range(n):
-            # 情景 s 的功率平衡（kWh）：em 系数为正，求解器会把它压到下界，即
-            # em_{s,t} = max(0, (load + chg - pv - dis - buy + cur)·Δ)，无需再写 max。
-            # buy 出现在每个情景里，所以"多买一点对冲"直接体现为各情景缺口同时变小。
-            add_row(
-                [
-                    (em(s, t), 1.0),
-                    (chg(s, t), -pe.DT),
-                    (dis(s, t), pe.DT),
-                    (cur(s, t), -pe.DT),
-                    (t, pe.DT),
-                ],
-                pe.DT * (load_s[s, t] - pv_s[s, t]),
-                np.inf,
-            )
-            # 储电量递推（kWh），初值 e_init 是当天 0:00 的实际储电量
-            rec = [
-                (soc(s, t), 1.0),
-                (chg(s, t), -pe.ETA * pe.DT),
-                (dis(s, t), pe.DT / pe.ETA),
-            ]
-            rhs = e_init if t == 0 else 0.0
-            if t > 0:
-                rec.append((soc(s, t - 1), -1.0))
-            add_row(rec, rhs, rhs)
-
-    # 不写"禁止同时充放电"的 0-1 约束：充放电各有 η 损耗，同时充放纯属烧电，而目标
-    # 里没有任何需要烧电的地方（弃光是免费的垃圾桶），所以 LP 松弛没有动机那么做。
-    # 省掉每情景 144 个 0-1 变量后，模型退化成纯 LP，HiGHS 单日 1.9 s。
-    A = sp.coo_matrix((vals, (rows, cols)), shape=(len(con_lb), nvar)).tocsr()
-    lo, hi = np.array(con_lb), np.array(con_ub)
-    eq = lo == hi  # 储电量递推是等式，其余是单边不等式
-    res = linprog(
-        cost,
-        A_ub=-A[~eq],
-        b_ub=-lo[~eq],
-        A_eq=A[eq],
-        b_eq=lo[eq],
-        bounds=list(zip(lower, upper)),
-        method="highs",
-    )
-    assert res.status == 0, f"求解失败: {res.message}"
-
-    x = res.x
+    x = np.asarray(h.getSolution().col_value)
     buy_v = x[:n]
 
     # ---- 单日解校验 ----
-    scenario_chg = np.stack([x[chg(s, 0) : chg(s, n)] for s in range(n_scen)])
-    scenario_dis = np.stack([x[dis(s, 0) : dis(s, n)] for s in range(n_scen)])
-    scenario_soc = np.stack([x[soc(s, 0) : soc(s, n)] for s in range(n_scen)])
-    scenario_cur = np.stack([x[cur(s, 0) : cur(s, n)] for s in range(n_scen)])
-    scenario_em = x[n + 4 * n * n_scen :].reshape(n_scen, n)
+    scenario_chg = x[m["chg"]].reshape(n_scen, n)
+    scenario_dis = x[m["dis"]].reshape(n_scen, n)
+    scenario_soc = x[m["soc"]].reshape(n_scen, n)
+    scenario_cur = x[m["cur"]].reshape(n_scen, n)
+    scenario_em = x[m["em"]].reshape(n_scen, n)
 
     assert (buy_v >= -1e-9).all(), "计划购电为负"
     assert scenario_chg.max() <= pe.P_MAX + 1e-6, "充电功率越界"
@@ -284,12 +344,12 @@ def solve_day_saa(
     )
     assert np.abs(scenario_em - np.clip(short, 0.0, None)).max() < 1e-3, "紧急购电未取到缺口值"
 
-    # res.fun 是模型**自认**的当日费用：计划购电费 + 紧急购电费的样本均值（+ 可忽略的
+    # 目标值是模型**自认**的当日费用：计划购电费 + 紧急购电费的样本均值（+ 可忽略的
     # 吞吐惩罚）。它按"储能照情景内最优调度"评估缺口，而实际执行走 02_pe.dispatch_
     # realized 的因果规则，两者必然有差——差额就是模型高估自己储能兜底能力的部分。
     # record 收集逐日的它，供调用方汇总；不传则照旧丢弃。
     if record is not None:
-        record.append(float(res.fun))
+        record.append(float(h.getInfo().objective_function_value))
 
     nan = np.full(n, np.nan)
     return buy_v, nan, nan, nan, nan

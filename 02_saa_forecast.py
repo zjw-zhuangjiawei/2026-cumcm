@@ -9,8 +9,8 @@ HiGHS 求解），输入是预测表给的 q16 / q50 / q84：负荷用正态拟�
 [0, PV_CAP] 上、分位数匹配的 Beta。
 
 驱动方式与 02_saa.py 完全相同，三个环境变量 SAA_SEED / SAA_N_SCEN / SAA_OUT_FILE
-照旧生效，所以 run_saa.slurm 只需把执行的那行换成 `uv run --frozen python
-02_saa_forecast.py` 就能用来跑多种子的抽样误差估计。
+照旧生效，需要换种子或情景数时在命令行前加上即可；默认 S = 50、单一种子 20260910，
+不做多种子的抽样误差估计。
 """
 
 import importlib

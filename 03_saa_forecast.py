@@ -31,9 +31,15 @@
 是对**同一天剩余时段**的期望，逐阶段相加会把前面阶段的期望紧急购电重复计入，得到的数
 没有干净的解释，所以这里只按实际值结算。
 
+**求解器**：与 02_saa.py 同一套机制——模型按（窗长，情景数，是否含偏差变量）缓存，逐次调用
+只改右端项与电价系数，HiGHS 沿用上一次的基热启动。一天的四个阶段各有一条热启动链（窗长
+144/108/72/36），全年 334 天从 930 s 降到 410 s。代价与 02 同源：附件 1 电价有重复值，同价
+时段之间搬电量不改变模型目标值，退化顶点可能换一个。实测 35 行 buy_plan 落在另一个等价
+顶点（最大 682 kWh），全年总购电费 13 400 263.3 → 13 400 522.9 元（+260 元，2e-5）；只解
+stage 0 的"不调整"基线新旧逐位相同，漂移全部来自调整阶段。
+
 求解与评估复用 03_pe.run()，随机种子与情景数沿用 02_saa.py 的 SAA_SEED / SAA_N_SCEN
-环境变量，run_saa.slurm 把执行的那行换成 `uv run --frozen python 03_saa_forecast.py`
-即可用来跑多种子的抽样误差估计。
+环境变量，在命令行前加上即可覆盖；默认 S = 50、单一种子 20260910。
 
 用法：
 
@@ -44,9 +50,9 @@ import importlib
 import os
 import time
 
+import highspy
 import numpy as np
 import scipy.sparse as sp
-from scipy.optimize import linprog
 
 fpe = importlib.import_module("03_pe_forecast")
 pe3 = fpe.pe3
@@ -94,6 +100,161 @@ def stage_scenarios(z, u, load_q, pv_q, s):
     return load, pv
 
 
+# 单阶段模型按 (窗长, 情景数, 是否含偏差变量) 缓存，机制与 02_saa.py 的 _model 相同：
+# 结构逐日、逐阶段不变，逐次调用只改右端项与目标系数，HiGHS 沿用上一次的基热启动。
+# 一天的四个阶段 → 四个独立的热启动链（窗长 144/108/72/36 各一条）。
+_MODELS: dict[tuple[int, int, bool], dict] = {}
+
+
+def _stage_model(n: int, n_scen: int, dev: bool) -> dict:
+    """装配（或取回）窗长 n、情景数 n_scen、是否含偏差变量的阶段模型。
+
+    变量按块排列：buy [| up dn] | （每情景）chg | dis | cur | soc | em，约束每情景 2n 行
+    （功率平衡不等式 + 储电量递推等式），dev 时行末再补 n 行偏差定义等式。逐次调用会变的
+    只有三类右端：平衡式、每情景 t = 0 的递推（逐情景的初始储电量）、偏差等式（当天计划）。
+    """
+    key = (n, n_scen, dev)
+    cached = _MODELS.get(key)
+    if cached is not None:
+        return cached
+
+    nfix = n + (2 * n if dev else 0)
+    nvar = nfix + 4 * n * n_scen + n * n_scen
+    s_idx = np.repeat(np.arange(n_scen), n)
+    t_idx = np.tile(np.arange(n), n_scen)
+    chg = nfix + s_idx * 4 * n + t_idx
+    dis = chg + n
+    cur = chg + 2 * n
+    soc = chg + 3 * n
+    em = nfix + 4 * n * n_scen + s_idx * n + t_idx
+    bal = s_idx * 2 * n + 2 * t_idx
+    socrow = bal + 1
+    nrow = 2 * n * n_scen + (n if dev else 0)
+
+    cost = np.zeros(nvar)  # buy 与偏差量的系数逐次由 _set_stage_price 写入
+    cost[chg] = cost[dis] = saa.THROUGHPUT_PENALTY * pe3.DT  # 吞吐惩罚与电价无关，一次定死
+    lower = np.zeros(nvar)
+    upper = np.full(nvar, np.inf)
+    upper[chg] = upper[dis] = pe3.P_MAX
+    lower[soc] = pe3.E_MIN
+    upper[soc] = pe3.E_MAX
+
+    rows = [bal, bal, bal, bal, bal, socrow, socrow, socrow, socrow[t_idx > 0]]
+    cols = [em, chg, dis, cur, t_idx, soc, chg, dis, soc[t_idx > 0] - 1]
+    vals = [
+        np.ones(bal.size),
+        np.full(bal.size, -pe3.DT),
+        np.full(bal.size, pe3.DT),
+        np.full(bal.size, -pe3.DT),
+        np.full(bal.size, pe3.DT),
+        np.ones(bal.size),
+        np.full(bal.size, -pe3.ETA * pe3.DT),
+        np.full(bal.size, pe3.DT / pe3.ETA),
+        np.full((t_idx > 0).sum(), -1.0),
+    ]
+    if dev:
+        # 偏差量 δ⁺ − δ⁻ = buy − buy^plan，每格一条等式（与情景无关）
+        drow = 2 * n * n_scen + np.arange(n)
+        rows += [drow, drow, drow]
+        cols += [n + np.arange(n), 2 * n + np.arange(n), np.arange(n)]
+        vals += [np.ones(n), -np.ones(n), -np.ones(n)]
+    A = sp.coo_matrix(
+        (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+        shape=(nrow, nvar),
+    ).tocsc()
+
+    row_lower = np.zeros(nrow)
+    row_upper = np.full(nrow, np.inf)
+    row_upper[socrow] = 0.0  # 递推是等式（t = 0 那行的右端逐次改）
+    if dev:
+        row_upper[2 * n * n_scen :] = 0.0  # 偏差定义也是等式
+
+    h = highspy.Highs()
+    h.setOptionValue("output_flag", False)
+    lp = highspy.HighsLp()
+    lp.num_col_ = nvar
+    lp.num_row_ = nrow
+    lp.col_cost_ = cost
+    lp.col_lower_ = lower
+    lp.col_upper_ = upper
+    lp.row_lower_ = row_lower
+    lp.row_upper_ = row_upper
+    lp.a_matrix_.format_ = highspy.MatrixFormat.kColwise
+    lp.a_matrix_.start_ = A.indptr
+    lp.a_matrix_.index_ = A.indices
+    lp.a_matrix_.value_ = A.data
+    h.passModel(lp)
+
+    # 逐次改边界的行：全部平衡行 + 每情景 t = 0 的递推行 +（dev）偏差行
+    movers = np.concatenate(
+        [bal, np.arange(0, 2 * n * n_scen, 2 * n) + 1, np.arange(nrow)[2 * n * n_scen :]]
+    ).astype(np.int32)
+    model = {
+        "h": h,
+        "n": n,
+        "n_scen": n_scen,
+        "dev": dev,
+        "nbal": bal.size,
+        "movers": movers,
+        "lo": np.empty(movers.size),
+        "up": np.full(movers.size, np.inf),  # 只有等式行会被写成有限值
+        "nfix": nfix,
+        "price": None,
+        "chg": chg,
+        "dis": dis,
+        "cur": cur,
+        "soc": soc,
+        "em": em,
+    }
+    _MODELS[key] = model
+    return model
+
+
+def _set_stage_rhs(
+    m: dict,
+    load_s: np.ndarray,
+    pv_s: np.ndarray,
+    e_init,
+    plan_win: np.ndarray | None,
+) -> None:
+    """改右端：情景平衡式、每情景 t = 0 的初始储电量、偏差等式的当天计划量。"""
+    lo, up = m["lo"], m["up"]
+    nbal, n_scen = m["nbal"], m["n_scen"]
+    lo[:nbal] = pe3.DT * (load_s - pv_s).ravel()
+    e0 = np.full(n_scen, float(e_init)) if np.ndim(e_init) == 0 else np.asarray(e_init, float)
+    lo[nbal : nbal + n_scen] = up[nbal : nbal + n_scen] = e0
+    if m["dev"]:
+        assert plan_win is not None
+        lo[nbal + n_scen :] = up[nbal + n_scen :] = -plan_win
+    m["h"].changeRowsBounds(m["movers"].size, m["movers"], lo, up)
+
+
+def _set_stage_price(m: dict, pw: np.ndarray) -> None:
+    """写入本期电价决定的系数：计划阶段是 buy 的购电费，调整阶段是 δ± 的偏差费；em 两者都有。
+
+    问题 3 电价每天相同（这里每次调用直接短路），问题 4 的 03 支路电价逐日变，靠这条改写。
+    """
+    if m["price"] is not None and np.array_equal(m["price"], pw):
+        return
+    n, n_scen, dev = m["n"], m["n_scen"], m["dev"]
+    h = m["h"]
+    if dev:
+        h.changeColsCost(n, np.arange(n, dtype=np.int32), np.zeros(n))
+        h.changeColsCost(n, n + np.arange(n, dtype=np.int32), pe3.EXCESS_RATIO * pw * pe3.DT)
+        h.changeColsCost(
+            n, 2 * n + np.arange(n, dtype=np.int32), -pe3.BREACH_RATIO * pw * pe3.DT
+        )
+    else:
+        h.changeColsCost(n, np.arange(n, dtype=np.int32), pw * pe3.DT)
+    h.changeColsCost(
+        n * n_scen,
+        np.arange(m["nfix"] + 4 * n * n_scen, m["nfix"] + 4 * n * n_scen + n * n_scen,
+                  dtype=np.int32),
+        pe3.EMERGENCY_RATIO * np.tile(pw, n_scen) / n_scen,
+    )
+    m["price"] = np.array(pw, dtype=float)
+
+
 def solve_stage_saa(
     price: np.ndarray,
     load_s: np.ndarray,
@@ -109,128 +270,29 @@ def solve_stage_saa(
     (情景数,) 的情景储电量（上一阶段承接下来的）；plan_win 是当天**全 144 格**的计划量，
     本函数取 s 起的切片；s == 0 时给 None（计划问题没有"偏差"可算）。
 
-    变量按块排列：buy [| up dn] | （每情景）chg | dis | cur | soc | em，与 02_saa.py
-    同一套装配方式（稀疏三元组直接交给 HiGHS，不经建模对象）。
-
-    em 按 kWh 记，平衡式取不等式 em ≥ 缺口，目标中 em 的系数为正，求解器自然会把它压到
-    下界，即 em = max(0, 缺口)，不必再写 max。
+    变量按块排列：buy [| up dn] | （每情景）chg | dis | cur | soc | em，与 02_saa.py 同一套
+    装配方式（稀疏三元组直接交给 HiGHS，不经建模对象）。模型本身由 _stage_model() 缓存，
+    本函数只改右端与系数；em 的系数为正，求解器会把它压到下界，即 em = max(0, 缺口)。
     """
     n = pe3.SLOTS - s
-    pw = price[s:]
     plan_win = None if plan_win is None else np.asarray(plan_win, dtype=float)[s:]
     dev = plan_win is not None
-    nfix = n + (2 * n if dev else 0)
 
-    def chg(c: int, t: int) -> int:
-        return nfix + c * 4 * n + t
+    m = _stage_model(n, n_scen, dev)
+    _set_stage_price(m, price[s:])
+    _set_stage_rhs(m, load_s, pv_s, e_init, plan_win)
+    h = m["h"]
+    h.run()
+    status = h.getModelStatus()
+    assert status == highspy.HighsModelStatus.kOptimal, f"求解失败: {status}"
 
-    def dis(c: int, t: int) -> int:
-        return nfix + c * 4 * n + n + t
-
-    def cur(c: int, t: int) -> int:
-        return nfix + c * 4 * n + 2 * n + t
-
-    def soc(c: int, t: int) -> int:
-        return nfix + c * 4 * n + 3 * n + t
-
-    def em(c: int, t: int) -> int:
-        return nfix + 4 * n * n_scen + c * n + t
-
-    nvar = nfix + 4 * n * n_scen + n * n_scen
-
-    # ---- 目标（元） ----
-    cost = np.zeros(nvar)
-    if dev:
-        # 调整阶段只结算偏差：多买的部分按 1.5 倍，少买的部分退 50%（见 03_pe.py）
-        cost[n : 2 * n] = pe3.EXCESS_RATIO * pw * pe3.DT
-        cost[2 * n : 3 * n] = -pe3.BREACH_RATIO * pw * pe3.DT
-    else:
-        cost[:n] = pw * pe3.DT  # 0:00 计划：计划购电费
-    cost[nfix + 4 * n * n_scen :] = pe3.EMERGENCY_RATIO * np.tile(pw, n_scen) / n_scen
-    for c in range(n_scen):  # 储能吞吐的微小惩罚，只为消解"同充同放"的退化解
-        cost[chg(c, 0) : chg(c, 0) + n] = saa.THROUGHPUT_PENALTY * pe3.DT
-        cost[dis(c, 0) : dis(c, 0) + n] = saa.THROUGHPUT_PENALTY * pe3.DT
-
-    # ---- 变量界 ----
-    lower = np.zeros(nvar)
-    upper = np.full(nvar, np.inf)
-    for c in range(n_scen):
-        upper[chg(c, 0) : chg(c, 0) + n] = pe3.P_MAX
-        upper[dis(c, 0) : dis(c, 0) + n] = pe3.P_MAX
-        lower[soc(c, 0) : soc(c, 0) + n] = pe3.E_MIN
-        upper[soc(c, 0) : soc(c, 0) + n] = pe3.E_MAX
-
-    rows: list[int] = []
-    cols: list[int] = []
-    vals: list[float] = []
-    con_lb: list[float] = []
-    con_ub: list[float] = []
-
-    def add_row(entries: list[tuple[int, float]], low: float, high: float) -> None:
-        r = len(con_lb)
-        for j, v in entries:
-            rows.append(r)
-            cols.append(j)
-            vals.append(v)
-        con_lb.append(low)
-        con_ub.append(high)
-
-    for c in range(n_scen):
-        e0 = float(e_init) if np.ndim(e_init) == 0 else float(e_init[c])
-        for t in range(n):
-            # 情景 c 的功率平衡（kWh）：buy 出现在每个情景里，所以"多买一点对冲误差"
-            # 直接体现为各情景缺口同时变小
-            add_row(
-                [
-                    (em(c, t), 1.0),
-                    (chg(c, t), -pe3.DT),
-                    (dis(c, t), pe3.DT),
-                    (cur(c, t), -pe3.DT),
-                    (t, pe3.DT),
-                ],
-                pe3.DT * (load_s[c, t] - pv_s[c, t]),
-                np.inf,
-            )
-            rec = [
-                (soc(c, t), 1.0),
-                (chg(c, t), -pe3.ETA * pe3.DT),
-                (dis(c, t), pe3.DT / pe3.ETA),
-            ]
-            rhs = e0 if t == 0 else 0.0
-            if t > 0:
-                rec.append((soc(c, t - 1), -1.0))
-            add_row(rec, rhs, rhs)
-
-    if dev:
-        # 偏差量 δ⁺ − δ⁻ = buy − buy^plan，确定性约束（plan 已定死）
-        for t in range(n):
-            add_row(
-                [(n + t, 1.0), (2 * n + t, -1.0), (t, -1.0)],
-                -float(plan_win[t]),
-                -float(plan_win[t]),
-            )
-
-    A = sp.coo_matrix((vals, (rows, cols)), shape=(len(con_lb), nvar)).tocsr()
-    lo, hi = np.array(con_lb), np.array(con_ub)
-    eq = lo == hi  # 储电量递推、偏差定义是等式，其余是单边不等式
-    res = linprog(
-        cost,
-        A_ub=-A[~eq],
-        b_ub=-lo[~eq],
-        A_eq=A[eq],
-        b_eq=lo[eq],
-        bounds=list(zip(lower, upper)),
-        method="highs",
-    )
-    assert res.status == 0, f"求解失败: {res.message}"
-
-    x = res.x
+    x = np.asarray(h.getSolution().col_value)
     buy_v = x[:n]
-    scenario_chg = np.stack([x[chg(c, 0) : chg(c, 0) + n] for c in range(n_scen)])
-    scenario_dis = np.stack([x[dis(c, 0) : dis(c, 0) + n] for c in range(n_scen)])
-    scenario_soc = np.stack([x[soc(c, 0) : soc(c, 0) + n] for c in range(n_scen)])
-    scenario_cur = np.stack([x[cur(c, 0) : cur(c, 0) + n] for c in range(n_scen)])
-    scenario_em = x[nfix + 4 * n * n_scen :].reshape(n_scen, n)
+    scenario_chg = x[m["chg"]].reshape(n_scen, n)
+    scenario_dis = x[m["dis"]].reshape(n_scen, n)
+    scenario_soc = x[m["soc"]].reshape(n_scen, n)
+    scenario_cur = x[m["cur"]].reshape(n_scen, n)
+    scenario_em = x[m["em"]].reshape(n_scen, n)
 
     # ---- 单阶段解校验 ----
     assert (buy_v >= -TOL).all(), "购电量为负"
