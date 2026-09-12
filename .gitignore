@@ -11,3 +11,6 @@ wheels/
 
 # 02_forecast.py 分片并行的中间产物
 02_forecast_part_*.csv
+
+# Slurm 作业日志（求解结果本身要提交，见 einit_out/）
+logs/
