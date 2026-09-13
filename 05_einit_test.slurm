@@ -18,14 +18,16 @@
 # 互相独立，各有自己的模块状态与 HiGHS 模型缓存，不共享任何东西，结果与串行逐位相同。
 #
 # --cpus-per-task=1：HiGHS 对这类中小规模 LP 多线程无增益（实测 22 核与单核持平）。
-# --time=02:00:00：本机最慢的一档是 04_saa_03_forecast.py（533 s，四分阶段 LP × 334 天），
-# 给集群节点留足余量。20 个任务同时在跑时，墙钟约等于最慢的那一个。
+# --time=02:00:00：最慢的是 03_saa_forecast.py，SAA_PART=both 要跑两段（调整 670 s +
+# 对照支），集群上实测 20 分 10 秒；单段的 04_saa_03_forecast.py 是 804 s / 13 分 27 秒。
+# 留足余量。任务同时在跑时，墙钟约等于最慢的那一个。
 #
 # **不改任何源文件**：包装器在导入目标脚本之前把 02_pe.E_INIT 与 03_pe.E_INIT 改成
 # 目标值，再 runpy 执行目标脚本。两份都要改，因为 03_pe 在 import 时把 pe.E_INIT
 # **拷贝**成了自己的模块全局（03_pe.py:52），只改 02_pe 到不了问题 3/4-3 那一支。
 # 默认值 6000 不动，四个脚本单独运行时行为逐位不变。输出一律落在 einit_out/，
-# 绝不覆盖根目录已跟踪的 plan_*.csv——这正是 SAA_OUT_FILE 环境变量存在的理由。
+# 绝不覆盖根目录已跟踪的 plan_*.csv——这正是 SAA_OUT_FILE 与 SAA_BASE_OUT_FILE
+# 两个环境变量存在的理由（后者给 03 支的"不调整"对照改道，见下面的 export）。
 #
 # 提交与汇总：
 #   sbatch 05_einit_test.slurm
@@ -34,6 +36,15 @@
 #
 # 本机没有 Slurm 时用同样的下标跑（22 核，20 个进程并行）：
 #   seq 0 19 | xargs -P 20 -I{} env SLURM_ARRAY_TASK_ID={} bash 05_einit_test.slurm
+#
+# **只跑其中几支**：EINIT_SCRIPTS 给逗号分隔的脚本名，没选中的阵列下标直接跳过，
+# 所以 --array 与 N_SCRIPTS 都不用改。E_INIT 五点照旧全跑。
+#
+#   EINIT_SCRIPTS=03_saa_forecast.py,04_saa_03_forecast.py bash 05_einit_test.slurm
+#
+# 注意 merge 汇总的是 einit_out/*.log 的**全量**（它不认这个变量）：子集跑之前先清空
+# einit_out/，否则新结果会和上一次留下的旧日志混在一张表里。merge 里逐日衰减与斜率
+# 两节只对 02 支有定义，那一支缺席时自动跳过。
 
 set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:-$PWD}"
@@ -43,6 +54,7 @@ VALUES=(1200 3600 6000 8400 10800)  # 5 点等距，覆盖 E_MIN=1200 ~ E_MAX=10
 SCRIPTS=(02_saa_forecast.py 03_saa_forecast.py 04_saa_02_forecast.py 04_saa_03_forecast.py)
 OUT_DIR=einit_out
 N_SCRIPTS=${#SCRIPTS[@]}  # 必须与 --array 的上界一致：20 = ${#VALUES[@]} × N_SCRIPTS
+EINIT_SCRIPTS=${EINIT_SCRIPTS:-}  # 空的 = 四支全跑
 
 # ---------------------------------------------------------------- merge：汇总
 if [[ "${1:-}" == "merge" ]]; then
@@ -102,6 +114,11 @@ for script in df["script"].unique(maintain_order=True):
 # ---- 逐日费用衰减 ----
 # 只有 02 那一支的结算足够干净（Σ price·buy + 5·Σ price·em，电价每天相同），
 # 所以衰减曲线只在这一支上做。03/04 那三支含偏差费与逐时电价，口径不通用。
+# EINIT_SCRIPTS 挑子集跑时 02 支可能缺席，那两节就没有定义，跳过（CSV 上面已经写完）。
+if "02_saa_forecast" not in df["script"].to_list():
+    print("\n本次没有跑 02_saa_forecast.py，逐日衰减与斜率两节需要它，跳过。")
+    raise SystemExit(0)
+
 price = pl.read_csv("stable_01.csv")["price"].to_numpy()
 assert len(price) == SLOTS, "电价序列长度不是 144"
 
@@ -168,10 +185,19 @@ SCRIPT=${SCRIPTS[$((i % N_SCRIPTS))]}
 TAG="${E_INIT}__${SCRIPT%.py}"
 LOG="$OUT_DIR/$TAG.log"
 
+# EINIT_SCRIPTS 只挑几支时，其余下标直接跳过（放在 uv sync 之前，省掉无谓的环境同步）
+if [[ -n "$EINIT_SCRIPTS" && ",$EINIT_SCRIPTS," != *",$SCRIPT,"* ]]; then
+    echo "跳过 E_INIT=${E_INIT} ${SCRIPT}（不在 EINIT_SCRIPTS 里）"
+    exit 0
+fi
+
 mkdir -p "$OUT_DIR"
 uv sync --frozen
 
 export E_INIT SAA_OUT_FILE="$OUT_DIR/$TAG.csv"
+# 03_saa_forecast.py 还会写一份"只执行 0:00 计划"的对照。它的默认路径是根目录的
+# plan_03_saa_forecast_base.csv —— 5 个 E_INIT 任务会并发抢同一个已跟踪文件，必须改道。
+export SAA_BASE_OUT_FILE="$OUT_DIR/$TAG_base.csv"
 uv run --frozen python - "$SCRIPT" >"$LOG" 2>&1 <<'PY'
 """在改过 E_INIT 的模块状态下执行目标脚本，不改动任何源文件。"""
 
