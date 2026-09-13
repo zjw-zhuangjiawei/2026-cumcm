@@ -32,9 +32,24 @@
 
 **于是逐格观测要插值**。节点取在整点上（V[m] = horizon m − ih 的值），格心偏移
 x = (j + 0.5)/6 ∈ (0, 1)，格值 = V[k] + (V[k+1] − V[k])·x，见 hour_ramp。发布时刻那个整点
-没有预报（horizon 从 1 起），该小时用 V[ih+1] 平推。不做三次样条：光伏日内曲线本就近线性，
+不在**本档**的 horizon 里（它从 1 起），但两档发布间隔正好 6 小时，所以它**落在上一档的
+horizon = 6 上**（0:00 那档取前一日 18:00，其余取同日上一档），左节点就用它，见
+prev_issue_node。只有全年第一天（2025-01-01 的 0:00 那档）真的没有上一档，那 6 格才退化为
+V[ih+1] 平推。不做三次样条：光伏日内曲线本就近线性，
 实测逐格相对小时均值的偏离只有 1…2 kW，样条只多带振荡。只做零阶保持（早期版本）的代价是
 逐格 MAE 361.6 / 407.2 / 281.0 / 17.8（四个发布时刻），插值后降到 201.3 / 200.3 / 106.0 / 17.8。
+
+左节点是否跨档取自上一档，命中"发布时刻所在小时"这 6 格。同一份代码、同一 334 天、同一
+预热段，只换这一条规则（融合 MAE/kW）：
+
+    发布 6:00   该小时 83.2 → 66.3    全档 139.6 → 138.7
+    发布 12:00  该小时 294.3 → 258.2  全档  87.2 →  84.2
+    发布 18:00  该小时 11.3 → 12.2    全档   1.9 →   2.1
+    发布 0:00   该小时光伏恒 0，无差别
+
+18:00 那 6 格是唯一变差的，36 格、光伏接近 0，0.15 kW 是噪声量级。平推本身在附件 3 单独
+看是 575.7 kW 的误差（6:00 那档），只是被融合里的 z1 抵掉大半，所以全档增益摊到 6/108 格
+后就只剩不到 1 kW。
 
 **光伏做逐格反方差融合**。两个来源都是同一个待估量的带噪观测：
 
@@ -48,18 +63,18 @@ x = (j + 0.5)/6 ∈ (0, 1)，格值 = V[k] + (V[k+1] − V[k])·x，见 hour_ram
 落在一天的什么时候，夜间光伏恒为 0、误差也是 0，正午出力大、误差也大，混着汇总会把两种
 情形平均掉。全年核对（发布日期之后所有格子，MAE/kW）：
 
-    发布 0:00   融合 130.2   我们自己 151.9   附件 3 206.6
-    发布 6:00   融合 139.8   我们自己 201.5   附件 3 206.1
-    发布 12:00  融合  87.3   我们自己 147.0   附件 3 109.2
-    发布 18:00  融合   1.9   我们自己   1.9   附件 3  19.4
+    发布 0:00   融合 130.0   我们自己 151.9   附件 3 206.6
+    发布 6:00   融合 138.7   我们自己 201.5   附件 3 180.1
+    发布 12:00  融合  84.2   我们自己 147.0   附件 3 105.6
+    发布 18:00  融合   2.1   我们自己   1.9   附件 3  15.9
 
-四个发布时刻融合都优于两个来源各自，12:00 最明显（87.3 对 147.0 / 109.2）——那一档附件 3
+四个发布时刻融合都优于两个来源各自，12:00 最明显（84.2 对 147.0 / 105.6）——那一档附件 3
 已经比我们自己准，融合把两者的信息都吃到了。18:00 只剩 36 格、光伏已归零，三者无差别。
 
 **早期版本在融合之上挂了一条随机游走先验**（x_t = x_{t−1} + w，Q 取实际值 10 分钟增量的
 方差），想借"发布时刻之前已经实测的格子"改善发布之后的格子。这条路是负收益，已删：
 把 Q 逐档调小，融合 MAE 单调变好（0:00 一档：Q×1 = 174.8、Q×0.1 = 413.9、Q×0.01 = 1028.9，
-Q → ∞ 即现在 = 130.2），最优就在"先验无信息"这个端点。原因是我们自己的预测误差在时间上
+Q → ∞ 即现在 = 130.0），最优就在"先验无信息"这个端点。原因是我们自己的预测误差在时间上
 强相关，用随机游走先验去平滑它既压不掉误差、又带来滞后；光伏真值本身光滑，z1 已经把
 事情说清楚了。换句话说：Q 存在的唯一理由是搬运实测信息，而实测信息对发布之后的格子
 没有净价值。
@@ -72,21 +87,27 @@ Q → ∞ 即现在 = 130.2），最优就在"先验无信息"这个端点。原
 
 标定打印里的 σ1 是全格平均（含夜间恒 0 的格子），白天逐格的 r1 才是融合实际用的量。
 
-**信息泄露**：两条硬约束。
+**信息泄露**：三条硬约束。
 
   1. 只用 02_forecast.csv 的 h=1 行——发布日即目标日，正是当天 0:00 手上那一份。h=2 是
      前一天发的、更差的版本，这里用不着。
-  2. r1 / r3 的扩张窗口截至**发布日之前**，当期数据不参与定权。已用扰动法核验：把某日
+  2. 跨档左节点只取**上一档**的 horizon 6：上一档发布在前，它的预报在发行时刻就已到手，
+     没有多看一眼未来。
+  3. r1 / r3 的扩张窗口截至**发布日之前**，当期数据不参与定权。已用扰动法核验：把某日
      第 0 / 72 / 108 格之后的实际光伏全部加 5000 kW，**该日 360 行输出一格都不变**，
      更早的日期也不变，只有更晚的日期变（那天的实际值成了它们的历史，本来就该看得到）。
 
 融合去掉随机游走之后不再读任何当期实测，所以约束比早期版本更干净——早期版本还要额外
 保证"发布时刻之前的实测只喂到第 6·ih−1 格"。
 
-**覆盖范围**：2025-02-01 ~ 2025-12-31（我们自己的预测从 2 月 1 日起），共 334 天，每天
-4 个发布时刻 × 当天剩余格数 = 360 行。03_pe.py / 03_quantile.py 按 365 天断言，读不了
-这份只有 334 天的表；消费端是另写的三个脚本（03_pe_forecast.py /
-03_quantile_forecast.py / 03_saa_forecast.py），它们自带按日期对齐的读取器。
+**覆盖范围**：2025-02-01 ~ 2025-12-31，共 334 天，每天 4 个发布时刻 × 当天剩余格数 =
+360 行。02_forecast.csv 从 **2025-01-16** 起，比本窗口早 16 天，那 16 天只喂 calibrate 的
+扩张窗口、不进输出（见 OUT_START）：没有它，2025-02-01 的 r1 会落到兜底值
+R_FLOOR_STD² = 1.0，等于开窗头几天把附件 3 的权重抬得过高。下游的规划窗口仍是 02-01 起。
+
+03_pe.py / 03_quantile.py 按 365 天断言，读不了这份只有 334 天的表；消费端是另写的三个
+脚本（03_pe_forecast.py / 03_quantile_forecast.py / 03_saa_forecast.py），它们自带按
+日期对齐的读取器。02_forecast.csv 多出来的那 16 天由 02_pe_forecast.WINDOW_START 裁掉。
 
 **已知局限**：
 
@@ -119,6 +140,10 @@ HOURS = 24
 PER_HOUR = 6  # 每小时 10 分钟格数
 ISSUE_HOURS = (0, 6, 12, 18)  # 附件 3 的发布时刻
 N_DAYS = 365
+
+# 输出起点。02_forecast.csv 从 2025-01-16 起，比它早的 16 天只喂 calibrate 的扩张窗口，
+# 不进输出——下游的规划窗口一律从 02-01 起，行数与列数都不动。
+OUT_START = "2025-02-01"
 
 ZERO_KW = 1e-3  # 低于它就当 0：夜里两个来源都是 1e-9 量级的浮点残渣，留着没意义
 R_FLOOR_STD = 1.0  # 观测标准差下限 (kW)：光伏夜间两个来源的标准差都是 0
@@ -153,6 +178,19 @@ def hour_ramp(lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
     非负时插值也不会为负，不必再截断。
     """
     return lo[..., None] + (hi - lo)[..., None] * X_SUB
+
+
+def prev_issue_node(fc3: np.ndarray) -> np.ndarray:
+    """上一档发布的 horizon=6 值 = 本档发布整点的出力，返回 (365, 4)。
+
+    两档发布间隔 6 小时，所以上一档的 horizon 6 正好落在本档的发布整点上——本档的 horizon
+    从 1 起，拿不到自己那个整点（见模块说明）。把发布时刻的轴展平后整体后移一格，0:00 那档
+    自然接到前一日 18:00。全年第一天没有上一档，留 NaN，调用方兜底。
+    """
+    h6 = fc3.reshape(-1, HOURS)[:, 5]  # horizon 6 → 索引 5
+    prev = np.full_like(h6, np.nan)
+    prev[1:] = h6[:-1]
+    return prev.reshape(fc3.shape[:2])
 
 
 def load_own() -> tuple[list[str], dict[str, tuple[tuple[float, ...], np.ndarray]]]:
@@ -221,11 +259,15 @@ def calibrate(
     r1 = or_cold(lead_mean(sq1), R_FLOOR_STD**2)
 
     real_s = real.reshape(N_DAYS, HOURS, PER_HOUR)
+    prev = prev_issue_node(fc3)  # 整点 k:00 在 k = ih 时取自上一档
     sq3 = np.full((N_DAYS, len(ISSUE_HOURS), HOURS), np.nan)
     for i, ih in enumerate(ISSUE_HOURS):
         for k in range(ih, HOURS):  # 目标落在发布之前的小时没有预报，留 NaN
             hi = fc3[:, i, k - ih]  # 整点 (k+1):00 的值
-            lo = fc3[:, i, k - ih - 1] if k > ih else hi  # 整点 k:00；发布那个整点没有预报
+            # 整点 k:00：k > ih 取本档的 horizon，k = ih 只能取上一档的 horizon 6
+            lo = fc3[:, i, k - ih - 1] if k > ih else (
+                np.where(np.isfinite(prev[:, i]), prev[:, i], hi)
+            )
             sq3[:, i, k] = ((hour_ramp(lo, hi) - real_s[:, k]) ** 2).mean(axis=1)
     # 夜间小时两个来源都是恒定的 0，残差也是 0；发布时刻之前的格子永远没有预报（留 NaN，
     # 用不到，不必兜底）
@@ -247,7 +289,7 @@ def fuse_day(own: np.ndarray, r1: np.ndarray, ext: np.ndarray, r3: np.ndarray) -
     早期版本在这里挂了一条随机游走先验（x_t = x_{t−1} + w，Q 取实际值 10 分钟增量的方差），
     想借此把"发布时刻之前已经实测的格子"灌进状态。实测这条路是负收益：把 Q 逐档调小，
     融合 MAE 单调变好（0:00 的一档：Q×1 = 174.8、Q×0.1 = 413.9、Q×0.01 = 1028.9，
-    而 Q → ∞ 即本函数 = 130.2），最优就在"先验无信息"这个端点上。原因是我们的预测误差
+    而 Q → ∞ 即本函数 = 130.0），最优就在"先验无信息"这个端点上。原因是我们的预测误差
     在时间上强相关，用随机游走先验去平滑它既压不掉误差、又带来滞后（Q 小时状态被钉死在
     起始值上）；光伏真值本身是光滑的，z1 已经把事情说清楚了。
 
@@ -275,10 +317,14 @@ def main() -> None:
     col = lambda name, lv: name if lv == 0.50 else f"{name}_q{round(lv * 100):02d}"
 
     r1, r3 = calibrate(q_pv[k50], real["photo_power"], j_of, fc3)
+    # 跨档左节点：发布整点的出力取自上一档的 horizon 6（见模块说明与 prev_issue_node）
+    prev = prev_issue_node(fc3)
 
     # 打印标定时跳过扩张窗口的冷启动段（r1 从我们自己的预测起始日算起，r3 从头算起）
+    n_warm = sum(d < OUT_START for d in own_days)
     warm = slice(j_of[0], None)
-    print(f"{SRC_OWN}: {len(own_days)} 天 {own_days[0]} ~ {own_days[-1]}（h=1）")
+    print(f"{SRC_OWN}: {len(own_days)} 天 {own_days[0]} ~ {own_days[-1]}（h=1），"
+          f"前 {n_warm} 天只作 r1/r3 扩张窗口的预热，不进输出")
     print(f"[标定] 我们自己的光伏 σ1 ≈ {np.sqrt(r1[j_of]).mean():.0f} kW，"
           f"附件 3 白天 σ3 ≈ {np.sqrt(r3[warm][:, :, 9:15]).mean():.0f} kW")
 
@@ -296,6 +342,8 @@ def main() -> None:
     cover = {ih: [0, 0, 0] for ih in ISSUE_HOURS}  # [在 [q16,q84] 内, > q50, 总数]
 
     for i_own, (day, j) in enumerate(zip(own_days, j_of)):
+        if day < OUT_START:
+            continue  # 预热日：已喂进 calibrate 的扩张窗口，不产生输出行
         act = real["photo_power"][j]
         med = q_pv[k50, i_own]
         ext = {ih: np.full(SLOTS, np.nan) for ih in ISSUE_HOURS}
@@ -306,7 +354,10 @@ def main() -> None:
             for i, ih in enumerate(ISSUE_HOURS):
                 if k >= ih:  # 附件 3 只预报发布时刻之后的小时
                     hi = fc3[j, i, k - ih]  # 整点 (k+1):00 的值
-                    lo = fc3[j, i, k - ih - 1] if k > ih else hi  # 整点 k:00；发布整点无预报
+                    # 整点 k:00：k > ih 取本档，k = ih 取上一档的 horizon 6（全年首日兜底）
+                    lo = fc3[j, i, k - ih - 1] if k > ih else (
+                        prev[j, i] if np.isfinite(prev[j, i]) else hi
+                    )
                     ext[ih][t] = lo + (hi - lo) * x
                     r3d[ih][t] = r3[j, i, k]  # 方差（未开方）
 
@@ -351,8 +402,9 @@ def main() -> None:
             c[1] += int((a > qs[k50, start:])[lit].sum())
             c[2] += int(lit.sum())
 
+    n_out = len(own_days) - n_warm
     out = pl.DataFrame(rows, schema=schema, orient="row")
-    assert out.height == len(own_days) * (SLOTS + 108 + 72 + 36), "输出行数不对"
+    assert out.height == n_out * (SLOTS + 108 + 72 + 36), "输出行数不对"
     vals = out.select(pl.selectors.numeric()).to_numpy()
     assert np.isfinite(vals).all(), "输出含缺失值"
     assert vals.min() >= 0, "输出出现负值"
@@ -361,11 +413,13 @@ def main() -> None:
         assert (np.diff(sub.to_numpy(), axis=1) >= -1e-9).all(), f"{ih}:00 光伏分位数不单调"
     out.write_csv(OUT)
 
-    print(f"\n[结果] {OUT}: {out.height} 行（{len(own_days)} 天 × 4 发布时刻 × 当天剩余格数）")
+    print(f"\n[结果] {OUT}: {out.height} 行（{n_out} 天 × 4 发布时刻 × 当天剩余格数）")
     print(f"       列：{', '.join(schema)}")
     print("[核对] 光伏在发布时刻之后所有格子的 MAE（kW）、[q16,q84] 覆盖率（理想 0.68）、"
           "P(y > q50)（理想 0.50）：")
-    own_med = q_pv[k50]
+    # 未融合的对照量也裁掉预热段，才有可比性（out 只有 02-01 之后）。
+    # 融合只平移、不变尺度，所以中位数均值会动、[q16, q84] 半宽不会动。
+    own_med = q_pv[k50, n_warm:]
     for ih in ISSUE_HOURS:
         n, fused, raw, ext_e = err[ih]
         ln, lf, lr, le = lit_err[ih]
@@ -379,7 +433,7 @@ def main() -> None:
     ).item()
     print(f"[结果] 光伏中位数均值 {out['photo_power'].mean():,.1f} kW"
           f"（未融合 {own_med.mean():,.1f}）；9:00—15:00 的 [q16, q84] 平均半宽 "
-          f"融合 {fused_hw:,.1f} kW（未融合 {((q_pv[k84] - q_pv[k16]) / 2)[:, 54:90].mean():,.1f}，"
+          f"融合 {fused_hw:,.1f} kW（未融合 {((q_pv[k84] - q_pv[k16]) / 2)[n_warm:, 54:90].mean():,.1f}，"
           f"只平移、不变尺度）")
 
 

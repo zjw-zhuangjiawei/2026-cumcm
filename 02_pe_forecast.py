@@ -11,6 +11,8 @@
 
 计划窗口是预测覆盖的 334 天（2025-02-01 ~ 2025-12-31），储电量初值取
 E_INIT = 6000 kWh，与 02_pe.py 全年窗口的起点一致；2025 年 1 月不在本窗口内。
+02_forecast.csv 实际从 2025-01-16 起（多出的 16 天是 03_forecast.py 的预热段），
+这里按 WINDOW_START 裁到 02-01。
 """
 
 import importlib
@@ -24,6 +26,11 @@ FORECAST_FILE = "02_forecast.csv"  # 02_forecast.py 产出的滚动预测长表
 REAL_FILE = pe.REAL_FILE  # 附件 2 实际值，用于事后结算紧急购电
 HORIZON = 1  # 取提前几天发布的预测：1 = 日前
 OUT_FILE = "plan_02_pe_forecast.csv"
+
+# 规划窗口起点。02_forecast.py 的 START 是 2025-01-16，比规划窗口早 16 天——那 16 天是给
+# 03_forecast.py 的 r1/r3 扩张窗口做冷启动预热的，不进任何一份计划。所有读取器都从这里裁，
+# 否则问题 4 的 assert pf["time"] == fc["time"]（04_forecast.csv 仍从 02-01 起）会挂。
+WINDOW_START = "2025-02-01"
 
 
 def load_forecast(horizon: int = HORIZON) -> dict:
@@ -42,7 +49,10 @@ def load_forecast(horizon: int = HORIZON) -> dict:
     price = pl.read_csv(pe.PRICE_FILE)["price"].to_numpy()
     assert len(price) == pe.SLOTS, "电价序列长度不是 144"
 
-    pred = pl.read_csv(FORECAST_FILE).filter(pl.col("horizon") == horizon)
+    pred = (
+        pl.read_csv(FORECAST_FILE)
+        .filter((pl.col("horizon") == horizon) & (pl.col("day") >= WINDOW_START))
+    )
     days = pred["day"].unique(maintain_order=True).to_list()
     assert pred.height == len(days) * pe.SLOTS, "同一目标日不是恰好 144 行"
 
