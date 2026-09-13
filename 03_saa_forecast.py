@@ -41,9 +41,19 @@ stage 0 的"不调整"基线新旧逐位相同，漂移全部来自调整阶段�
 求解与评估复用 03_pe.run()，随机种子与情景数沿用 02_saa.py 的 SAA_SEED / SAA_N_SCEN
 环境变量，在命令行前加上即可覆盖；默认 S = 50、单一种子 20260910。
 
+**环境变量**（命令行前加上即可覆盖）：
+
+    SAA_SEED/SAA_N_SCEN       随机种子与情景数，默认 20260910 / 50
+    SAA_OUT_FILE              带调整那一跑的逐时段结果，默认 plan_03_saa_forecast.csv
+    SAA_BASE_OUT_FILE         只执行 0:00 计划那一跑的逐时段结果，默认
+                              plan_03_saa_forecast_base.csv
+    SAA_PART                  跑哪一段：adjust（只跑带调整）、base（只跑对照）、
+                              both（两段都跑并报净收益，默认）
+
 用法：
 
     uv run python 03_saa_forecast.py
+    env SAA_PART=base uv run python 03_saa_forecast.py     # 只重跑对照
 """
 
 import importlib
@@ -60,6 +70,9 @@ saa = importlib.import_module("02_saa")
 
 Z84 = saa.Z84  # 0.9945，负荷正态拟合与 02_saa.sample_scenarios 共用同一个常数
 OUT_FILE = "plan_03_saa_forecast.csv"
+# "只执行 0:00 计划"的对照，逐时段结果另写一份：论文表"三种方案的全年总购电费"里
+# 那一行要从文件核，不能只留在 stdout 的汇总里
+BASE_OUT_FILE = "plan_03_saa_forecast_base.csv"
 
 # 校验用的数值容差。HiGHS 的原始可行性容差是 1e-7，而本模型的量级到 1e4（kWh 口径的
 # em、SOC），残差按矩阵范数相对缩放，实测会出现 −8e-8 kWh 这样的越界。用 1e-9 去卡会
@@ -393,6 +406,11 @@ def main() -> None:
     seed = int(os.environ.get("SAA_SEED", saa.SEED))
     n_scen = int(os.environ.get("SAA_N_SCEN", saa.N_SCEN))
     out_file = os.environ.get("SAA_OUT_FILE", OUT_FILE)
+    base_out_file = os.environ.get("SAA_BASE_OUT_FILE", BASE_OUT_FILE)
+    # 跑哪一段：adjust 只跑带调整的全年，base 只跑"只执行 0:00 计划"的对照，both 两段都跑
+    # 并报出净收益。估抽样误差的作业数组要把两段拆开跑时，用这个开关各跑各的。
+    part = os.environ.get("SAA_PART", "both")
+    assert part in ("both", "adjust", "base"), f"SAA_PART 取值非法：{part}"
 
     fc = fpe.load_forecast()
     load_q_m = (fc["load_levels"], fc["load_q"])
@@ -414,16 +432,24 @@ def main() -> None:
           f"末段外推端点越界 {saa.pv_cap_hits(pv_q_m[0], pv_q_m[1], pv_cap_m)} 格")
 
     solver = make_saa_solver(load_q_m, pv_q_m, n_scen, seed, pv_cap_m)
-    t0 = time.perf_counter()
-    out = pe3.run(fc["price"], fc["time"], fc["load"], fc["photo_power"],
-                  fc["load_real"], fc["photo_power_real"], out_file, "SAA-FC3", solver=solver)
-    print(f"\n[SAA-FC3] 全年求解用时 {time.perf_counter() - t0:,.0f} s")
+    out = base = None
+
+    if part in ("both", "adjust"):
+        t0 = time.perf_counter()
+        out = pe3.run(fc["price"], fc["time"], fc["load"], fc["photo_power"],
+                      fc["load_real"], fc["photo_power_real"], out_file, "SAA-FC3",
+                      solver=solver)
+        print(f"\n[SAA-FC3] 全年求解用时 {time.perf_counter() - t0:,.0f} s")
 
     # 题目要求分析"是否需要引入其他时刻的预报制定调整购电策略"：再跑一遍只用 0:00
     # 预报、完全不调整的对照，两者总费用之差就是调整策略的净收益（口径同 03_pe.main）。
-    base = pe3.run(fc["price"], fc["time"], fc["load"], fc["photo_power"],
-                   fc["load_real"], fc["photo_power_real"], "", "SAA-FC3-不调整",
-                   solver=solver, use_adjust=False)
+    if part in ("both", "base"):
+        base = pe3.run(fc["price"], fc["time"], fc["load"], fc["photo_power"],
+                       fc["load_real"], fc["photo_power_real"], base_out_file, "SAA-FC3-不调整",
+                       solver=solver, use_adjust=False)
+
+    if out is None or base is None:
+        return
 
     price_tiled = np.tile(fc["price"], len(fc["days"]))
 
